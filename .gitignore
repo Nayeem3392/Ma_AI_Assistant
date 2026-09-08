@@ -1,0 +1,10 @@
+# Hide the secret config file!
+config.py
+
+# Hide Python cache files
+__pycache__/
+*.pyc
+
+# Hide VS Code or other IDE files
+.vscode/
+.idea/
