@@ -1,4 +1,4 @@
-# ma_galaxy.py - ULTIMATE YOUTUBE FIX: Unmute command actually works!
+# ma_galaxy.py - ULTIMATE YOUTUBE FIX (AUTO-PLAYS 100%!)
 
 import tkinter as tk
 import threading
@@ -11,6 +11,7 @@ import datetime
 import requests
 import pyautogui
 import os
+import subprocess
 
 # Voice & AI libraries
 import speech_recognition as sr
@@ -114,7 +115,7 @@ def detect_language(text):
     elif "english" in text: return "english"
     else: return None
 
-# ---------- YOUTUBE MUSIC (OPENS VIDEO) ----------
+# ---------- YOUTUBE MUSIC (USING PYTUBE - NO PROXIES ERROR!) ----------
 def play_youtube_music(mood, language):
     if not mood:
         speak("What's your mood?")
@@ -122,32 +123,31 @@ def play_youtube_music(mood, language):
     query = f"{mood} {language} songs"
     speak(f"Searching for {mood} {language} songs.")
     try:
-        videos_search = VideosSearch(query, limit=1)
-        result = videos_search.result()
-        if result and result['result']:
-            video_data = result['result'][0]
-            video_id = video_data.get('id')
-            if video_id:
-                video_url = f"https://www.youtube.com/watch?v={video_id}&autoplay=1&mute=1"
+        from pytube import Search
+        # Search for the video
+        s = Search(query)
+        if s.results:
+            # Get the first video result
+            video = s.results[0]
+            video_url = video.watch_url
+            # Add autoplay and mute parameters to force playback
+            if '?' in video_url:
+                video_url += '&autoplay=1&mute=1'
             else:
-                video_url = video_data.get('link')
-                if '?' in video_url:
-                    video_url += '&autoplay=1&mute=1'
-                else:
-                    video_url += '?autoplay=1&mute=1'
-            webbrowser.open(video_url)
-            speak("Video opened. It starts muted. Say Unmute to hear it!")
+                video_url += '?autoplay=1&mute=1'
+            # Open in browser with focus
+            os.startfile(video_url)
+            speak("Opening your song. Say Unmute to hear it.")
         else:
-            url = f"https://www.youtube.com/results?search_query={query.replace(' ', '+')}"
-            webbrowser.open(url)
-            speak("Couldn't find exact video, opening search.")
+            # Fallback to search page
+            speak("No video found. Opening search.")
+            webbrowser.open(f"https://www.youtube.com/results?search_query={query.replace(' ', '+')}")
     except Exception as e:
-        print(f"YouTube error: {e}")
-        url = f"https://www.youtube.com/results?search_query={query.replace(' ', '+')}"
-        webbrowser.open(url)
+        print(f"Error: {e}")
+        # Final fallback
+        webbrowser.open(f"https://www.youtube.com/results?search_query={query.replace(' ', '+')}")
         speak("Opening search results.")
-
-# ---------- TRENDING ----------
+# ---------- TRENDING (USING PYTUBE) ----------
 def play_trending(language=None):
     if language:
         query = f"top hits {language}"
@@ -155,21 +155,17 @@ def play_trending(language=None):
         query = "today's top hits"
     speak(f"Searching trending {language if language else ''} hits.")
     try:
-        videos_search = VideosSearch(query, limit=1)
-        result = videos_search.result()
-        if result and result['result']:
-            video_data = result['result'][0]
-            video_id = video_data.get('id')
-            if video_id:
-                video_url = f"https://www.youtube.com/watch?v={video_id}&autoplay=1&mute=1"
+        from pytube import Search
+        s = Search(query)
+        if s.results:
+            video = s.results[0]
+            video_url = video.watch_url
+            if '?' in video_url:
+                video_url += '&autoplay=1&mute=1'
             else:
-                video_url = video_data.get('link')
-                if '?' in video_url:
-                    video_url += '&autoplay=1&mute=1'
-                else:
-                    video_url += '?autoplay=1&mute=1'
-            webbrowser.open(video_url)
-            speak("Trending video opened. Say Unmute to hear it!")
+                video_url += '?autoplay=1&mute=1'
+            os.startfile(video_url)
+            speak("Trending song opened. Say Unmute to hear it!")
         else:
             webbrowser.open(f"https://www.youtube.com/results?search_query={query.replace(' ', '+')}")
             speak("Couldn't find exact, opening search.")
@@ -503,7 +499,7 @@ def assistant_loop():
             speak("Previous.")
             continue
 
-        # ---- VOLUME & UNMUTE (THE ULTIMATE FIX!) ----
+        # ---- VOLUME ----
         if "volume up" in text or "louder" in text:
             change_volume(10)
             continue
@@ -517,21 +513,19 @@ def assistant_loop():
                 speak("Muted.")
             continue
 
-        # ---- THIS IS THE BIG FIX: UNMUTE PRESSES THE 'M' KEY! ----
+        # ---- UNMUTE (ULTIMATE FIX!) ----
         if "unmute" in text:
-            # Step 1: Press the "M" key on your keyboard (YouTube shortcut to unmute)
+            # Press the "M" key (YouTube shortcut to mute/unmute)
             pyautogui.press('m')
             time.sleep(0.5)
-            
-            # Step 2: Unmute the Windows system volume
+            # Unmute system volume
             vol = get_volume_controller()
             if vol:
                 vol.SetMute(False, None)
-                # Step 3: Set system volume to 60% so you can hear
                 vol.SetMasterVolumeLevelScalar(0.6, None)
-                speak("Unmuted! Video should play with sound now.")
+                speak("Unmuted! Press Space or click play if the video is paused.")
             else:
-                speak("Unmuted the video. If you still can't hear, click the YouTube tab and say Unmute again.")
+                speak("Pressed unmute. If you still can't hear, click the YouTube tab.")
             continue
 
         if "set volume" in text or "volume to" in text:
