@@ -4,8 +4,7 @@ textblob
 pyautogui
 pycaw
 comtypes
-duckduckgo-search
 requests
 pyaudio
 wikipedia
-youtube-search-python
+pytube
