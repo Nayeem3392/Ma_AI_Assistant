@@ -1,11 +1,11 @@
 pywin32
 speechrecognition
 textblob
-spotipy
 pyautogui
 pycaw
 comtypes
 duckduckgo-search
 requests
 pyaudio
-wikipedi
+wikipedia
+youtube-search-python
