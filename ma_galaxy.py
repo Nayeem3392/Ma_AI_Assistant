@@ -1,4 +1,4 @@
-# ma_galaxy.py - AUTO-PLAYS YOUTUBE (MUTED) + VOLUME FIX
+# ma_galaxy.py - ULTIMATE YOUTUBE FIX: Unmute command actually works!
 
 import tkinter as tk
 import threading
@@ -16,7 +16,7 @@ import os
 import speech_recognition as sr
 from textblob import TextBlob
 
-# ---------- YOUTUBE SEARCH (GETS THE FIRST VIDEO LINK) ----------
+# ---------- YOUTUBE SEARCH ----------
 from youtubesearchpython import VideosSearch
 
 # ---------- GLOBAL ----------
@@ -114,7 +114,7 @@ def detect_language(text):
     elif "english" in text: return "english"
     else: return None
 
-# ---------- YOUTUBE MUSIC (FIXED: AUTO-PLAYS MUTED!) ----------
+# ---------- YOUTUBE MUSIC (OPENS VIDEO) ----------
 def play_youtube_music(mood, language):
     if not mood:
         speak("What's your mood?")
@@ -126,22 +126,17 @@ def play_youtube_music(mood, language):
         result = videos_search.result()
         if result and result['result']:
             video_data = result['result'][0]
-            # Get the video ID directly to build a clean URL
             video_id = video_data.get('id')
             if video_id:
-                # CRUCIAL FIX: &mute=1 forces the video to play automatically (muted)
-                # Browsers allow muted autoplay! The user can unmute using "Volume up".
                 video_url = f"https://www.youtube.com/watch?v={video_id}&autoplay=1&mute=1"
             else:
-                # Fallback to provided link
                 video_url = video_data.get('link')
                 if '?' in video_url:
                     video_url += '&autoplay=1&mute=1'
                 else:
                     video_url += '?autoplay=1&mute=1'
-            
             webbrowser.open(video_url)
-            speak("Playing your song. (It starts muted, say Volume Up to unmute).")
+            speak("Video opened. It starts muted. Say Unmute to hear it!")
         else:
             url = f"https://www.youtube.com/results?search_query={query.replace(' ', '+')}"
             webbrowser.open(url)
@@ -174,7 +169,7 @@ def play_trending(language=None):
                 else:
                     video_url += '?autoplay=1&mute=1'
             webbrowser.open(video_url)
-            speak("Playing trending hits. (Starts muted, say Volume Up to unmute).")
+            speak("Trending video opened. Say Unmute to hear it!")
         else:
             webbrowser.open(f"https://www.youtube.com/results?search_query={query.replace(' ', '+')}")
             speak("Couldn't find exact, opening search.")
@@ -508,7 +503,7 @@ def assistant_loop():
             speak("Previous.")
             continue
 
-        # ---- VOLUME ----
+        # ---- VOLUME & UNMUTE (THE ULTIMATE FIX!) ----
         if "volume up" in text or "louder" in text:
             change_volume(10)
             continue
@@ -521,12 +516,24 @@ def assistant_loop():
                 vol.SetMute(True, None)
                 speak("Muted.")
             continue
+
+        # ---- THIS IS THE BIG FIX: UNMUTE PRESSES THE 'M' KEY! ----
         if "unmute" in text:
+            # Step 1: Press the "M" key on your keyboard (YouTube shortcut to unmute)
+            pyautogui.press('m')
+            time.sleep(0.5)
+            
+            # Step 2: Unmute the Windows system volume
             vol = get_volume_controller()
             if vol:
                 vol.SetMute(False, None)
-                speak("Unmuted.")
+                # Step 3: Set system volume to 60% so you can hear
+                vol.SetMasterVolumeLevelScalar(0.6, None)
+                speak("Unmuted! Video should play with sound now.")
+            else:
+                speak("Unmuted the video. If you still can't hear, click the YouTube tab and say Unmute again.")
             continue
+
         if "set volume" in text or "volume to" in text:
             for word in text.split():
                 if word.isdigit():
