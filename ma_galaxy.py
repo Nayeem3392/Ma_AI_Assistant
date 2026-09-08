@@ -1,4 +1,4 @@
-# ma_galaxy.py - THE AI ASSISTANT (Uses config.py for secrets)
+# ma_galaxy.py - AUTO-PLAYS YOUTUBE (MUTED) + VOLUME FIX
 
 import tkinter as tk
 import threading
@@ -11,28 +11,20 @@ import datetime
 import requests
 import pyautogui
 import os
-import subprocess
 
 # Voice & AI libraries
 import speech_recognition as sr
 from textblob import TextBlob
-import spotipy
-from spotipy.oauth2 import SpotifyOAuth
 
-# ---------- IMPORT THE SECRETS FROM CONFIG.PY ----------
-try:
-    from config import SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET, SPOTIFY_REDIRECT_URI
-except ImportError:
-    print("ERROR: config.py not found! Create it with your Spotify keys.")
-    sys.exit(1)
+# ---------- YOUTUBE SEARCH (GETS THE FIRST VIDEO LINK) ----------
+from youtubesearchpython import VideosSearch
 
-# ---------- SEARCH ENGINE ----------
-try:
-    from duckduckgo_search import DDGS
-    DDGS_AVAILABLE = True
-except ImportError:
-    DDGS_AVAILABLE = False
-    print("Install duckduckgo-search: pip install duckduckgo-search")
+# ---------- GLOBAL ----------
+current_status = "idle"
+current_mood = None
+is_awake = True
+is_running = True
+last_query = ""
 
 # ---------- VOLUME ----------
 try:
@@ -42,47 +34,7 @@ try:
 except ImportError:
     VOLUME_AVAILABLE = False
 
-# ---------- GLOBAL ----------
-current_status = "idle"
-current_mood = None
-is_awake = True
-is_running = True
-last_query = ""
-
-# ---------- VOLUME FUNCTIONS ----------
-def get_volume_controller():
-    if not VOLUME_AVAILABLE:
-        return None
-    try:
-        devices = AudioUtilities.GetSpeakers()
-        interface = devices.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
-        return interface.QueryInterface(IAudioEndpointVolume)
-    except:
-        return None
-
-def set_volume(level):
-    vol = get_volume_controller()
-    if vol is None:
-        speak("Volume unavailable.")
-        return
-    try:
-        vol.SetMasterVolumeLevelScalar(max(0.0, min(1.0, level / 100.0)), None)
-        speak(f"Volume {int(level)}.")
-    except:
-        speak("Volume error.")
-
-def change_volume(delta):
-    vol = get_volume_controller()
-    if vol is None:
-        speak("Volume unavailable.")
-        return
-    try:
-        current = vol.GetMasterVolumeLevelScalar() * 100
-        set_volume(max(0, min(100, current + delta)))
-    except:
-        speak("Volume error.")
-
-# ---------- VOICE ----------
+# ---------- VOICE (FAST) ----------
 def speak(text):
     global current_status
     print(f"\n🤖 Ma: {text}")
@@ -116,7 +68,7 @@ def listen():
         update_ball_animation()
         r.adjust_for_ambient_noise(source, duration=0.5)
         try:
-            audio = r.listen(source, timeout=4, phrase_time_limit=5)
+            audio = r.listen(source, timeout=6, phrase_time_limit=8)
         except:
             current_status = "idle"
             update_ball_animation()
@@ -130,13 +82,14 @@ def listen():
     except:
         return ""
 
-# ---------- MOOD & LANG ----------
+# ---------- MOOD ----------
 def detect_mood(text):
-    if not text: return "calm"
-    happy = ["happy", "joy", "excited", "great", "good", "awesome"]
-    sad = ["sad", "down", "depressed", "lonely", "blue"]
-    energetic = ["energetic", "pumped", "workout", "party", "dance"]
-    calm = ["calm", "chill", "relax", "peaceful", "sleepy"]
+    if not text:
+        return None
+    happy = ["happy", "joy", "excited", "great", "good", "awesome", "fantastic", "wonderful", "amazing", "glad", "cheerful"]
+    sad = ["sad", "down", "depressed", "lonely", "blue", "crying", "upset", "unhappy", "gloomy", "miserable", "sorrow"]
+    energetic = ["energetic", "pumped", "workout", "party", "dance", "hyper", "active", "lively", "enthusiastic"]
+    calm = ["calm", "chill", "relax", "peaceful", "sleepy", "tired", "mellow", "serene", "quiet"]
     for w in happy:
         if w in text: return "happy"
     for w in sad:
@@ -146,8 +99,12 @@ def detect_mood(text):
     for w in calm:
         if w in text: return "calm"
     blob = TextBlob(text)
-    return "happy" if blob.sentiment.polarity > 0.2 else "sad" if blob.sentiment.polarity < -0.2 else "calm"
+    polarity = blob.sentiment.polarity
+    if polarity > 0.2: return "happy"
+    elif polarity < -0.2: return "sad"
+    else: return "calm"
 
+# ---------- LANGUAGE ----------
 def detect_language(text):
     if "tamil" in text: return "tamil"
     elif "malayalam" in text: return "malayalam"
@@ -157,10 +114,84 @@ def detect_language(text):
     elif "english" in text: return "english"
     else: return None
 
+# ---------- YOUTUBE MUSIC (FIXED: AUTO-PLAYS MUTED!) ----------
+def play_youtube_music(mood, language):
+    if not mood:
+        speak("What's your mood?")
+        return
+    query = f"{mood} {language} songs"
+    speak(f"Searching for {mood} {language} songs.")
+    try:
+        videos_search = VideosSearch(query, limit=1)
+        result = videos_search.result()
+        if result and result['result']:
+            video_data = result['result'][0]
+            # Get the video ID directly to build a clean URL
+            video_id = video_data.get('id')
+            if video_id:
+                # CRUCIAL FIX: &mute=1 forces the video to play automatically (muted)
+                # Browsers allow muted autoplay! The user can unmute using "Volume up".
+                video_url = f"https://www.youtube.com/watch?v={video_id}&autoplay=1&mute=1"
+            else:
+                # Fallback to provided link
+                video_url = video_data.get('link')
+                if '?' in video_url:
+                    video_url += '&autoplay=1&mute=1'
+                else:
+                    video_url += '?autoplay=1&mute=1'
+            
+            webbrowser.open(video_url)
+            speak("Playing your song. (It starts muted, say Volume Up to unmute).")
+        else:
+            url = f"https://www.youtube.com/results?search_query={query.replace(' ', '+')}"
+            webbrowser.open(url)
+            speak("Couldn't find exact video, opening search.")
+    except Exception as e:
+        print(f"YouTube error: {e}")
+        url = f"https://www.youtube.com/results?search_query={query.replace(' ', '+')}"
+        webbrowser.open(url)
+        speak("Opening search results.")
+
+# ---------- TRENDING ----------
+def play_trending(language=None):
+    if language:
+        query = f"top hits {language}"
+    else:
+        query = "today's top hits"
+    speak(f"Searching trending {language if language else ''} hits.")
+    try:
+        videos_search = VideosSearch(query, limit=1)
+        result = videos_search.result()
+        if result and result['result']:
+            video_data = result['result'][0]
+            video_id = video_data.get('id')
+            if video_id:
+                video_url = f"https://www.youtube.com/watch?v={video_id}&autoplay=1&mute=1"
+            else:
+                video_url = video_data.get('link')
+                if '?' in video_url:
+                    video_url += '&autoplay=1&mute=1'
+                else:
+                    video_url += '?autoplay=1&mute=1'
+            webbrowser.open(video_url)
+            speak("Playing trending hits. (Starts muted, say Volume Up to unmute).")
+        else:
+            webbrowser.open(f"https://www.youtube.com/results?search_query={query.replace(' ', '+')}")
+            speak("Couldn't find exact, opening search.")
+    except:
+        webbrowser.open(f"https://www.youtube.com/results?search_query={query.replace(' ', '+')}")
+        speak("Opening search results.")
+
 # ---------- KNOWLEDGE ----------
+try:
+    from duckduckgo_search import DDGS
+    DDGS_AVAILABLE = True
+except ImportError:
+    DDGS_AVAILABLE = False
+
 def search_knowledge(query, length="short"):
     if not DDGS_AVAILABLE:
-        return "Search engine not available. Install duckduckgo-search."
+        return "Install duckduckgo-search for knowledge."
     try:
         with DDGS() as ddgs:
             answers = list(ddgs.answers(query))
@@ -172,14 +203,9 @@ def search_knowledge(query, length="short"):
                 else:
                     return " ".join(words[:150])
             else:
-                try:
-                    import wikipedia
-                    summary = wikipedia.summary(query, sentences=3 if length=="short" else 6)
-                    return summary
-                except:
-                    return "No information found."
-    except Exception as e:
-        return f"Search error: {e}"
+                return "No information found."
+    except:
+        return "Search error."
 
 # ---------- OPEN COMMANDS ----------
 def open_app_or_website(cmd):
@@ -247,79 +273,38 @@ def open_app_or_website(cmd):
         speak(f"Opening {cmd}")
         return True
 
-# ---------- SPOTIFY ----------
-def get_spotify_client():
-    scope = "user-modify-playback-state user-read-playback-state"
-    return spotipy.Spotify(auth_manager=SpotifyOAuth(
-        client_id=SPOTIFY_CLIENT_ID,
-        client_secret=SPOTIFY_CLIENT_SECRET,
-        redirect_uri=SPOTIFY_REDIRECT_URI,
-        scope=scope,
-        open_browser=True
-    ))
-
-def get_trending_playlist(sp, language):
-    if language and language != "english":
-        query = f"top 50 {language} songs playlist"
-    else:
-        query = "today's top hits playlist"
-    results = sp.search(q=query, type='playlist', limit=5)
-    playlists = results['playlists']['items']
-    if not playlists and language and language != "english":
-        query = f"trending {language} hits playlist"
-        results = sp.search(q=query, type='playlist', limit=5)
-        playlists = results['playlists']['items']
-    return playlists[0]['uri'] if playlists else None
-
-def get_playlist_for_mood(sp, mood, language):
-    query = f"{mood} {language} songs playlist"
-    results = sp.search(q=query, type='playlist', limit=5)
-    playlists = results['playlists']['items']
-    return playlists[0]['uri'] if playlists else None
-
-def play_playlist(sp, playlist_uri):
-    devices = sp.devices()
-    if not devices['devices']:
-        speak("No Spotify device. Opening web.")
-        return False
-    sp.start_playback(device_id=devices['devices'][0]['id'], context_uri=playlist_uri)
-    speak("Enjoy!")
-    return True
-
-def fallback_play(query_text):
-    webbrowser.open(f"https://www.youtube.com/results?search_query={query_text.replace(' ', '+')}")
-    speak("Opening YouTube.")
-
-def play_music_for_mood_language(mood, language):
-    if not mood:
-        speak("Mood?")
-        return False
-    speak(f"Playing {mood} {language}.")
+# ---------- VOLUME ----------
+def get_volume_controller():
+    if not VOLUME_AVAILABLE:
+        return None
     try:
-        sp = get_spotify_client()
-        playlist_uri = get_playlist_for_mood(sp, mood, language)
-        if playlist_uri:
-            if not play_playlist(sp, playlist_uri):
-                fallback_play(f"{mood} {language} songs")
-        else:
-            fallback_play(f"{mood} {language} songs")
+        devices = AudioUtilities.GetSpeakers()
+        interface = devices.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+        return interface.QueryInterface(IAudioEndpointVolume)
     except:
-        fallback_play(f"{mood} {language} songs")
-    return True
+        return None
 
-def play_trending(language=None):
-    lang_name = language if language else "global"
-    speak(f"Trending {lang_name}.")
+def set_volume(level):
+    vol = get_volume_controller()
+    if vol is None:
+        speak("Volume unavailable.")
+        return
     try:
-        sp = get_spotify_client()
-        playlist_uri = get_trending_playlist(sp, language)
-        if playlist_uri:
-            if not play_playlist(sp, playlist_uri):
-                fallback_play(f"top hits {language if language else ''}")
-        else:
-            fallback_play(f"top hits {language if language else ''}")
+        vol.SetMasterVolumeLevelScalar(max(0.0, min(1.0, level / 100.0)), None)
+        speak(f"Volume {int(level)}.")
     except:
-        fallback_play(f"top hits {language if language else ''}")
+        speak("Volume error.")
+
+def change_volume(delta):
+    vol = get_volume_controller()
+    if vol is None:
+        speak("Volume unavailable.")
+        return
+    try:
+        current = vol.GetMasterVolumeLevelScalar() * 100
+        set_volume(max(0, min(100, current + delta)))
+    except:
+        speak("Volume error.")
 
 # ---------- GUI ----------
 def update_ball_animation():
@@ -389,12 +374,14 @@ def assistant_loop():
         if not text:
             continue
 
+        # ---- SHUTDOWN ----
         if "shutdown" in text or "close" in text:
             speak("Goodbye Nayeem!")
             is_running = False
             root.after(200, root.quit)
             break
 
+        # ---- GOODBYE / SLEEP ----
         if "goodbye" in text or "sleep" in text:
             if is_awake:
                 is_awake = False
@@ -404,6 +391,13 @@ def assistant_loop():
             else:
                 continue
 
+        # ---- STOP VIDEO ----
+        if "stop video" in text or "stop music" in text:
+            pyautogui.press('playpause')
+            speak("Video paused.")
+            continue
+
+        # ---- IF ASLEEP, ONLY WAKE WORD ----
         if not is_awake:
             if "hello ma" in text or "hi ma" in text:
                 is_awake = True
@@ -412,19 +406,27 @@ def assistant_loop():
                 time.sleep(1)
                 mood_response = listen()
                 current_mood = detect_mood(mood_response)
+                while not current_mood:
+                    speak("Sorry, didn't catch that. Say happy, sad, energetic, or calm.")
+                    mood_response = listen()
+                    current_mood = detect_mood(mood_response)
                 speak(f"{current_mood}.")
                 speak("Language?")
                 time.sleep(1)
                 lang_response = listen()
                 language = detect_language(lang_response)
+                while not language:
+                    speak("Say English, Hindi, Telugu, Tamil, Kannada, or Malayalam.")
+                    lang_response = listen()
+                    language = detect_language(lang_response)
                 if not language:
                     language = "english"
                     speak("English.")
-                play_music_for_mood_language(current_mood, language)
+                play_youtube_music(current_mood, language)
                 speak("Done.")
             continue
 
-        # KNOWLEDGE
+        # ---- KNOWLEDGE ----
         question_triggers = ["what is", "tell me about", "who is", "define", "explain", "what are"]
         is_question = False
         query = ""
@@ -447,7 +449,7 @@ def assistant_loop():
             speak(answer)
             continue
 
-        # OPEN COMMANDS
+        # ---- OPEN COMMANDS ----
         if text.startswith("open ") or "launch " in text or "start " in text:
             thing = ""
             if text.startswith("open "):
@@ -461,13 +463,13 @@ def assistant_loop():
                 open_app_or_website(thing)
                 continue
 
-        # TIME
+        # ---- TIME ----
         if "time" in text and ("what" in text or "tell" in text):
             now = datetime.datetime.now().strftime("%I:%M %p")
             speak(f"The time is {now}.")
             continue
 
-        # WEATHER
+        # ---- WEATHER ----
         if "weather" in text:
             words = text.split()
             city = "Hyderabad"
@@ -487,10 +489,11 @@ def assistant_loop():
                 speak("Weather unavailable.")
             continue
 
-        # MEDIA CONTROLS
+        # ---- MEDIA CONTROLS ----
         if "pause" in text or "stop" in text:
-            pyautogui.press('playpause')
-            speak("Paused.")
+            if "video" in text or "music" in text:
+                pyautogui.press('playpause')
+                speak("Paused.")
             continue
         if "resume" in text or "play" in text and "trending" not in text and "switch" not in text:
             pyautogui.press('playpause')
@@ -505,7 +508,7 @@ def assistant_loop():
             speak("Previous.")
             continue
 
-        # VOLUME
+        # ---- VOLUME ----
         if "volume up" in text or "louder" in text:
             change_volume(10)
             continue
@@ -531,39 +534,47 @@ def assistant_loop():
                     break
             continue
 
-        # LANGUAGE SWITCH
+        # ---- LANGUAGE SWITCH ----
         lang = detect_language(text)
         if lang and current_mood:
             speak(f"Switching to {lang}.")
-            play_music_for_mood_language(current_mood, lang)
+            play_youtube_music(current_mood, lang)
             speak("Done.")
             continue
         elif lang and not current_mood:
             speak("Tell your mood first.")
             continue
 
-        # TRENDING
+        # ---- TRENDING ----
         if "trending" in text or "top hits" in text:
             lang = detect_language(text)
             play_trending(lang)
             speak("Done.")
             continue
 
-        # WAKE WORD
+        # ---- WAKE WORD (FULL FLOW) ----
         if "hello ma" in text or "hi ma" in text:
             speak("Mood?")
             time.sleep(1)
             mood_response = listen()
             current_mood = detect_mood(mood_response)
+            while not current_mood:
+                speak("Sorry, didn't catch that. Say happy, sad, energetic, or calm.")
+                mood_response = listen()
+                current_mood = detect_mood(mood_response)
             speak(f"{current_mood}.")
             speak("Language?")
             time.sleep(1)
             lang_response = listen()
             language = detect_language(lang_response)
+            while not language:
+                speak("Say English, Hindi, Telugu, Tamil, Kannada, or Malayalam.")
+                lang_response = listen()
+                language = detect_language(lang_response)
             if not language:
                 language = "english"
                 speak("English.")
-            play_music_for_mood_language(current_mood, language)
+            play_youtube_music(current_mood, language)
             speak("Done.")
             continue
 
