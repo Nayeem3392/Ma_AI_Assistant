@@ -174,30 +174,26 @@ def play_trending(language=None):
         speak("Opening search results.")
 
 # ---------- KNOWLEDGE ----------
-try:
-    from duckduckgo_search import DDGS
-    DDGS_AVAILABLE = True
-except ImportError:
-    DDGS_AVAILABLE = False
-
 def search_knowledge(query, length="short"):
-    if not DDGS_AVAILABLE:
-        return "Install duckduckgo-search for knowledge."
+    if not query:
+        return "Please ask a question."
     try:
+        from ddgs import DDGS
         with DDGS() as ddgs:
-            answers = list(ddgs.answers(query))
-            if answers:
-                answer = answers[0].text
-                words = answer.split()
+            # Get instant answer
+            answer = ddgs.text(query, max_results=1)
+            if answer:
+                text = list(answer)[0]['body']  # Extract text
+                words = text.split()
                 if length == "short":
                     return " ".join(words[:30])
                 else:
                     return " ".join(words[:150])
             else:
                 return "No information found."
-    except:
-        return "Search error."
-
+    except Exception as e:
+        print(f"Search error: {e}")
+        return "Search error. Please try again."
 # ---------- OPEN COMMANDS ----------
 def open_app_or_website(cmd):
     site_map = {
