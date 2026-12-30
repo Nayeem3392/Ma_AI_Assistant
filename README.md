@@ -23,9 +23,27 @@ Text mode always works, even with no mic, no speakers and no internet.
   breathes when idle, ripples while listening, spins while thinking and
   pulses while speaking. Chat transcript, quick-action chips, drag by the
   header, always-on-top toggle.
+- **Real actions, not theory** — say **"open Paro song in youtube"** or
+  **"play lofi beats"** and Ma finds the actual first video (yt-dlp) and
+  plays it with autoplay in your **Brave** browser (`MA_BROWSER=brave`
+  in `.env`; `chrome` / `edge` / `default` also work, and if Brave is not
+  found Ma says so and uses the default browser). **"Open WhatsApp"**,
+  **"open Spotify"**, **"open VS Code"**, **"open Brave"** really launch
+  the app — known install paths, Windows protocol apps and your Start
+  Menu shortcuts are all searched, with fuzzy names ("watsapp" works).
+  Sites open in Brave too: **"open github"**.
+- **Stop mid-sentence** — while Ma is reading a long paragraph, just say
+  **"stop"** (or "stop talking", "quiet", "enough") and she stops
+  immediately, then listens for your next command. Typing `stop`,
+  pressing **Esc**, or pressing the mic button also stops her. Honest
+  limitation: on speakers the mic hears Ma's own voice, so an echo guard
+  ignores transcripts matching what she is saying — if she is literally
+  saying the word "stop" in a paragraph, say **"Ma, stop"**. Headphones
+  make stop detection near-perfect.
 - **Voice** — a background listening loop runs continuously (one thread,
-  never freezes the UI, pauses while Ma is speaking). Say **"hey ma"** or
-  **"jarvis tell a joke"**; while awake every command works. Clear queued speech
+  never freezes the UI; while Ma speaks it listens only for "stop").
+  Say **"hey ma"** or **"jarvis tell a joke"**; while awake every command
+  works. Clear queued speech
   (best Windows voice auto-picked, sentence-chunked, interruptible —
   press the mic to barge in). Speech recognition defaults to **en-IN**
   with cached room calibration and typo-tolerant command matching, so
@@ -34,9 +52,9 @@ Text mode always works, even with no mic, no speakers and no internet.
   "what is my favourite colour". Notes, todos, reminders and timers are
   saved in SQLite and survive restarts. Destructive actions ask first.
 - **Skills** — time/date, weather (no API key), safe calculator, unit
-  conversion, open sites/apps (allowlist only, no shell injection),
-  YouTube/music search, media keys, volume (Windows), screenshot,
-  system info, jokes and quotes.
+  conversion, real app/site opening and YouTube playback in Brave
+  (argv-only launching, no shell injection), media keys, volume
+  (Windows), screenshot, system info, jokes and quotes.
 - **Brain** — fast local intents first. Add a free `GEMINI_API_KEY` for
   full AI chat; without it, knowledge questions fall back to
   DuckDuckGo/Wikipedia, and offline it says so honestly.
@@ -107,6 +125,7 @@ Copy `.env.example` to `.env`. Everything is optional:
 | `MA_CITY` | Default city for "weather" |
 | `MA_STT_LANGUAGE` | Speech recognition language (default `en-IN`) |
 | `MA_TTS_RATE` / `MA_TTS_VOICE` | Speech speed / preferred voice name |
+| `MA_BROWSER` | Browser for YouTube/sites: `brave` (default), `chrome`, `edge`, `default` |
 
 ## Commands to try
 
@@ -115,7 +134,8 @@ Copy `.env.example` to `.env`. Everything is optional:
 `help` · `weather in Hyderabad` · `calculate 15 percent of 2400` ·
 `convert 5 km to miles` · `remember that my exam is on Monday` ·
 `add todo finish assignment` · `remind me in 10 minutes to drink water` ·
-`remind me at 5 pm to call mom` · `play lofi beats` · `open github` ·
+`remind me at 5 pm to call mom` · `open Paro song in youtube` · `play lofi beats` · `open whatsapp` ·
+`open spotify` · `open github` · `stop` (while Ma is talking) ·
 `volume 40` · `system info` · `tell me a joke` · `who is Alan Turing`
 
 ## Project layout
@@ -125,7 +145,8 @@ ma_galaxy.py        thin launcher (backward compatible)
 ma/
   brain.py          intent router + fuzzy command correction + confirmations
   memory.py         SQLite facts / notes / todos / reminders / history
-  skills.py         safe actions (allowlisted sites & apps, media, volume)
+  actions.py        real actions: YouTube playback in Brave, app launching
+  skills.py         media, volume, system info, jokes (re-exports actions)
   knowledge.py      Gemini -> DuckDuckGo -> Wikipedia -> honest offline
   calc.py           safe AST calculator + unit conversion
   voice.py          TTS fallback chain (pyttsx3/SAPI/PowerShell) + STT

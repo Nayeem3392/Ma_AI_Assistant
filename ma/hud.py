@@ -22,7 +22,7 @@ from tkinter import font as tkfont
 
 from .brain import Assistant
 from .presence import PresenceController
-from .voice import Listener, Speaker
+from .voice import Listener, Speaker, is_stop_command
 
 BG = "#05070f"
 PANEL = "#0b1020"
@@ -86,6 +86,7 @@ class Hud:
         if not self.presence.awake:
             self.hud.withdraw()
 
+        self.assistant.is_speaking = lambda: self.speaker.is_speaking
         self.assistant.on_reminder = lambda msg: self._events.put(("reminder", msg, ""))
         self.assistant.start_scheduler()
         self.speaker.on_speaking = lambda on: self._events.put(
@@ -97,6 +98,7 @@ class Hud:
         for window in (self.root, self.hud):
             window.bind_all("<Control-Alt-m>", lambda _e: self._toggle())
             window.bind_all("<Control-Alt-M>", lambda _e: self._toggle())
+            window.bind_all("<Escape>", lambda _e: self._stop_speaking())
         self._say("Ma", "Online. Call Ma or Jarvis, click the orb, or type below. "
                         "Say sleep to hide me.")
         self.root.after(16, self._tick)
@@ -336,7 +338,14 @@ class Hud:
                 time.sleep(0.3)
                 continue
             if self.speaker.is_speaking:
-                time.sleep(0.15)  # do not listen to my own voice
+                # Mid-paragraph: listen ONLY for "stop" (echo-guarded),
+                # so the user can cut Ma off mid-sentence.
+                heard = self.listener.listen(timeout=3.0, phrase_limit=3.0,
+                                             retry=False)
+                if heard and is_stop_command(
+                        heard, self.speaker.current_text,
+                        time.time() - self.speaker.speaking_started_at):
+                    self._events.put(("stop_speaking", heard, ""))
                 continue
             heard = self.listener.listen(timeout=5.0, phrase_limit=14.0,
                                          retry=False)
@@ -482,11 +491,20 @@ class Hud:
         self.transcript.configure(state="disabled")
         self.transcript.see("end")
 
+    def _stop_speaking(self, heard: str = "stop") -> None:
+        self.speaker.interrupt()
+        self._say("You", heard)
+        self._say("Ma", "Stopped.")
+        self._set_state("listening" if self._voice_active() else "idle")
+
     def _submit(self, preset: str | None = None) -> None:
         text = (preset or self.entry.get()).strip()
         if not text:
             return
         self.entry.delete(0, "end")
+        if is_stop_command(text) or text.lower().strip(" .!") == "stop":
+            self._stop_speaking(text)
+            return
         self.presence.awake = True
         self._say("You", text)
         self._set_state("thinking")
@@ -495,7 +513,9 @@ class Hud:
     def _work(self, text: str) -> None:
         reply = self.assistant.handle(text)
         self._events.put(("reply", reply.text, reply.action))
-        if reply.action != "hide":
+        if reply.action == "stop_speaking":
+            self.speaker.interrupt()
+        elif reply.action != "hide":
             self.speaker.say(reply.text)
         else:
             self.speaker.say("Going to sleep.")
@@ -561,6 +581,8 @@ class Hud:
                         self._set_state("asleep")
                 elif kind == "voice_status":
                     self._voice_status_changed(payload)
+                elif kind == "stop_speaking":
+                    self._stop_speaking(payload)
                 elif kind == "heard":
                     self._handle_heard(payload)
                 elif kind == "exit":

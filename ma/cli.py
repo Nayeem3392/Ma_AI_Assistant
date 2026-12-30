@@ -8,7 +8,8 @@ import time
 from .brain import Assistant
 from .presence import PresenceController
 from .config import Settings
-from .voice import Listener, Speaker, doctor_lines, run_voice_test
+from .voice import (Listener, Speaker, doctor_lines, is_stop_command,
+                    run_voice_test)
 
 BANNER = """
 ╔══════════════════════════════════════╗
@@ -29,9 +30,17 @@ def run_text(assistant: Assistant, speaker: Speaker) -> int:
             return 0
         if not raw:
             continue
+        if raw.lower().strip(" .!") in ("stop", "stop talking", "quiet",
+                                         "enough", "shut up"):
+            speaker.interrupt()
+            print("Ma: Stopped.")
+            continue
         reply = assistant.handle(raw)
         print(f"Ma: {reply.text}")
-        speaker.say(reply.text)
+        if reply.action == "stop_speaking":
+            speaker.interrupt()
+        else:
+            speaker.say(reply.text)
         if reply.exit:
             speaker.wait_idle(timeout=15)
             return 0
@@ -52,7 +61,14 @@ def run_voice(assistant: Assistant, speaker: Speaker) -> int:
     while True:
         try:
             if speaker.is_speaking:
-                time.sleep(0.15)
+                # Listen ONLY for "stop" so Ma can be cut off mid-paragraph.
+                heard = listener.listen(timeout=3.0, phrase_limit=3.0,
+                                        retry=False)
+                if heard and is_stop_command(
+                        heard, speaker.current_text,
+                        time.time() - speaker.speaking_started_at):
+                    speaker.interrupt()
+                    print("\nHeard: stop\nMa: Stopped.")
                 continue
             heard = listener.listen(timeout=5.0, retry=False)
         except KeyboardInterrupt:
@@ -80,7 +96,10 @@ def run_voice(assistant: Assistant, speaker: Speaker) -> int:
         command = decision.command or heard
         reply = assistant.handle(command)
         print(f"Ma: {reply.text}")
-        speaker.say(reply.text)
+        if reply.action == "stop_speaking":
+            speaker.interrupt()
+        else:
+            speaker.say(reply.text)
         if reply.action == "hide":
             presence.sleep()
         if reply.exit:
@@ -129,11 +148,13 @@ def main(argv: list[str] | None = None) -> int:
     speaker = Speaker(enabled=settings.voice_enabled and not args.no_voice,
                       rate=settings.tts_rate, voice=settings.tts_voice)
     speaker.start()
+    assistant.is_speaking = lambda: speaker.is_speaking
 
     if args.command:
         reply = assistant.handle(" ".join(args.command))
         print(reply.text)
-        speaker.say(reply.text)
+        if reply.action != "stop_speaking":
+            speaker.say(reply.text)
         speaker.wait_idle(timeout=30)  # do not exit before Ma finishes speaking
         return 0
     if args.hud:

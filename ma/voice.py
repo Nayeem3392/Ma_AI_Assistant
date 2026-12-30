@@ -444,6 +444,22 @@ def doctor_lines(settings, factories=None) -> list[str]:
     lines.append("Gemini key: present" if settings.gemini_api_key
                  else "Gemini key: not set (optional; web fallback still works)")
     lines.append(f"Network: {'allowed' if settings.allow_network else 'offline mode'}")
+    try:
+        from .actions import BROWSER_NAMES, find_browser, normalize_browser
+        pref = normalize_browser(getattr(settings, "browser", "brave"))
+        _key, exe = find_browser(pref)
+        lines.append(f"Browser: {BROWSER_NAMES[pref]}"
+                     + (f" found ({exe})" if exe else
+                        " NOT found — sites/videos open in the default browser"
+                        if pref != "default" else ""))
+    except Exception:
+        pass
+    try:
+        import yt_dlp  # noqa: F401
+        lines.append("YouTube direct play: ok (yt-dlp installed)")
+    except ImportError:
+        lines.append("YouTube direct play: yt-dlp MISSING — songs open as "
+                     "search results (pip install -r requirements-windows.txt)")
     return lines
 
 
@@ -489,6 +505,8 @@ class Speaker:
         self._pending = 0
         self._idle = threading.Condition()
         self.is_speaking = False
+        self.current_text = ""       # what Ma is saying right now (echo guard)
+        self.speaking_started_at = 0.0
         self.backend_name: str | None = None
         self.error: str | None = None
         self.on_speaking = None  # callable(bool)
@@ -723,6 +741,8 @@ class Speaker:
             # Clear any stale barge-in flag from while we were idle, so
             # it can never mute this or later utterances.
             self._interrupt.clear()
+            self.current_text = text
+            self.speaking_started_at = time.time()
             try:
                 self._notify_speaking(True)
                 for chunk in chunk_sentences(text):
@@ -738,6 +758,7 @@ class Speaker:
                 self._backend_index = 0
                 self.backend_name = None
             finally:
+                self.current_text = ""
                 self._notify_speaking(False)
                 with self._idle:
                     self._pending = max(0, self._pending - 1)
@@ -748,6 +769,55 @@ class Speaker:
             except Exception:
                 pass
             self._backend = None
+
+
+# --------------------------------------------------------------------------
+# Stop-mid-speech: "stop" while Ma is reading a long paragraph.
+# --------------------------------------------------------------------------
+
+STOP_PHRASES = {"stop", "stop talking", "stop speaking", "please stop",
+                "quiet", "be quiet", "enough", "shut up", "stop it",
+                "ok stop", "okay stop", "ma stop", "jarvis stop",
+                "hey ma stop", "hey jarvis stop"}
+
+
+def _norm_words(text: str) -> list[str]:
+    return re.sub(r"[^a-z0-9 ]+", " ", (text or "").lower()).split()
+
+
+def is_stop_command(transcript: str, spoken_text: str = "",
+                    seconds_since_start: float | None = None) -> bool:
+    """True if a transcript heard WHILE Ma speaks is the user saying stop.
+
+    Echo guard: the mic hears Ma's own voice through the speakers, so a
+    transcript that merely matches the text Ma is currently speaking is
+    ignored. A stop word must be prominent — the whole short phrase, or
+    leading it — and a brief grace period after speech starts ignores
+    recognition of the first words. Headphones make this near-perfect;
+    on speakers the guard trades a little sensitivity for no self-stops.
+    """
+    if seconds_since_start is not None and seconds_since_start < 0.8:
+        return False  # grace: do not react to the start of my own voice
+    words = _norm_words(transcript)
+    if not words:
+        return False
+    phrase = " ".join(words)
+    addressed = phrase.startswith(("ma ", "jarvis ", "hey ma ", "hey jarvis "))
+    repeated = words.count("stop") >= 2
+    is_stop = phrase in STOP_PHRASES or repeated or (
+        words[0] == "stop" and len(words) <= 4)
+    if not is_stop:
+        return False
+    spoken = " ".join(_norm_words(spoken_text))
+    if spoken and not addressed and not repeated:
+        core = phrase.removeprefix("please ").strip()
+        if core in spoken:
+            return False  # that is my own voice coming back through the mic
+        overlap = sum(1 for w in words if w in spoken.split())
+        if len(words) > 2 and overlap / len(words) > 0.6:
+            return False  # mostly an echo of the paragraph, not a command
+    return True
+
 
 
 class Listener:

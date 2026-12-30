@@ -614,3 +614,220 @@ def test_sapi_fresh_voice_per_utterance(monkeypatch):
     backend.speak("First.", event)
     backend.speak("Second.", event)
     assert dispatches == [("First.", 1), ("Second.", 1)]
+
+
+# -- Real actions: YouTube in Brave, real apps, stop mid-speech -------------
+from ma import actions
+from ma.voice import is_stop_command
+
+WIN_ENV = {"ProgramFiles": r"C:\Program Files",
+           "ProgramFiles(x86)": r"C:\Program Files (x86)",
+           "LOCALAPPDATA": r"C:\Users\nayee\AppData\Local",
+           "APPDATA": r"C:\Users\nayee\AppData\Roaming",
+           "ProgramData": r"C:\ProgramData"}
+
+
+class FakePopen:
+    calls = []
+
+    def __init__(self, argv, **kw):
+        assert kw.get("shell") is False  # never a shell
+        FakePopen.calls.append(argv)
+
+
+def test_brave_path_selection_and_fallback():
+    brave = r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"
+    key, exe = actions.find_browser("brave", env=WIN_ENV, platform="win32",
+                                    exists=lambda p: p == brave,
+                                    which=lambda n: None)
+    assert (key, exe) == ("brave", brave)
+    # Not installed anywhere -> exe None, caller falls back + says so.
+    key, exe = actions.find_browser("brave", env=WIN_ENV, platform="win32",
+                                    exists=lambda p: False,
+                                    which=lambda n: None)
+    assert (key, exe) == ("brave", None)
+    assert actions.find_browser("default", env=WIN_ENV,
+                                platform="win32") == ("default", None)
+    assert actions.normalize_browser("nonsense") == "brave"
+
+
+def test_open_url_in_brave_argv_no_shell():
+    FakePopen.calls = []
+    brave = r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"
+    result = actions.open_url("https://www.youtube.com/watch?v=abc&autoplay=1",
+                              browser="brave", popen=FakePopen, env=WIN_ENV,
+                              platform="win32", exists=lambda p: p == brave,
+                              which=lambda n: None)
+    assert result.ok and result.browser == "Brave"
+    assert FakePopen.calls == [[brave,
+                                "https://www.youtube.com/watch?v=abc&autoplay=1"]]
+
+
+def test_open_url_brave_missing_falls_back_honestly():
+    opened = []
+    result = actions.open_url("https://github.com", browser="brave",
+                              popen=FakePopen, browser_open=opened.append,
+                              env=WIN_ENV, platform="win32",
+                              exists=lambda p: False, which=lambda n: None)
+    assert result.ok and opened == ["https://github.com"]
+    assert "Brave was not found" in result.browser
+
+
+def test_play_youtube_resolves_actual_video():
+    FakePopen.calls = []
+    brave = r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"
+    text = actions.play_youtube(
+        "paro song", browser="brave",
+        resolver=lambda q: ("https://www.youtube.com/watch?v=XYZ123&autoplay=1",
+                            "Paro — Official Video"),
+        popen=FakePopen, env=WIN_ENV, platform="win32",
+        exists=lambda p: p == brave, which=lambda n: None)
+    assert text == "Playing Paro — Official Video on YouTube in Brave."
+    assert FakePopen.calls[0][1].endswith("watch?v=XYZ123&autoplay=1")
+
+
+def test_play_youtube_fallback_is_honest_search():
+    opened = []
+    text = actions.play_youtube("paro song", browser="brave",
+                                resolver=lambda q: None,
+                                browser_open=opened.append, env=WIN_ENV,
+                                platform="win32", exists=lambda p: False,
+                                which=lambda n: None)
+    assert "could not fetch the exact video" in text
+    assert "search" in text and "yt-dlp" in text
+    assert opened and "results?search_query=paro+song" in opened[0]
+
+
+def test_resolve_youtube_builds_autoplay_watch_url():
+    entry = {"id": "dQw4w9WgXcQ", "title": "Some Song"}
+    url, title = actions.resolve_youtube("some song",
+                                         extractor=lambda q: entry)
+    assert url == "https://www.youtube.com/watch?v=dQw4w9WgXcQ&autoplay=1"
+    assert title == "Some Song"
+    assert actions.resolve_youtube("x", extractor=lambda q: None) is None
+    assert actions.resolve_youtube(
+        "x", extractor=lambda q: {"id": "bad id!", "url": "https://evil"}) is None
+
+
+@pytest.mark.parametrize("command,query", [
+    ("open paro song in youtube", "paro song"),
+    ("play paro song on youtube", "paro song"),
+    ("jarvis open paro song in youtube", "paro song"),
+    ("can you play lofi beats", "lofi beats"),
+    ("put on paro song", "paro song"),
+    ("open paro song", "paro song"),
+])
+def test_youtube_command_parsing_beats_theory(ma, monkeypatch, command, query):
+    seen = {}
+
+    def fake_play(q, browser="brave", **kw):
+        seen["query"], seen["browser"] = q, browser
+        return f"Playing {q} on YouTube in Brave."
+
+    monkeypatch.setattr(actions, "play_youtube", fake_play)
+    reply = ma.handle(command)
+    assert reply.intent == "youtube_play"          # action, not knowledge
+    assert seen == {"query": query, "browser": "brave"}
+    assert reply.text.startswith("Playing")
+
+
+def test_open_app_command_beats_theory(ma, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(actions, "open_app",
+                        lambda name, **kw: seen.update(name=name) or
+                        f"Opening {name}.")
+    reply = ma.handle("open whatsapp")
+    assert reply.intent == "open" and seen["name"] == "whatsapp"
+    reply = ma.handle("please open spotify app")
+    assert reply.intent == "open" and seen["name"] == "spotify app"
+
+
+def test_app_fuzzy_matching():
+    assert actions.match_app("whatsapp")[0] == "whatsapp"
+    assert actions.match_app("whats app")[0] == "whatsapp"
+    assert actions.match_app("watsapp")[0] == "whatsapp"      # fuzzy typo
+    assert actions.match_app("vscode")[0] == "vs code"
+    assert actions.match_app("brave browser")[0] == "brave"
+    assert actions.match_app("file explorer")[0] == "file explorer"
+    assert actions.match_app("telegrm")[0] == "telegram"
+    assert actions.match_app("some random thing") is None
+
+
+def test_open_app_known_path_and_protocol():
+    FakePopen.calls = []
+    wa = r"C:\Users\nayee\AppData\Local\WhatsApp\WhatsApp.exe"
+    text = actions.open_app("whatsapp", env=WIN_ENV, platform="win32",
+                            exists=lambda p: p == wa, which=lambda n: None,
+                            shortcuts=[], popen=FakePopen)
+    assert text == "Opening WhatsApp."
+    assert FakePopen.calls == [[wa]]
+    # No exe anywhere -> protocol app via startfile.
+    started = []
+    text = actions.open_app("settings", env=WIN_ENV, platform="win32",
+                            exists=lambda p: False, which=lambda n: None,
+                            shortcuts=[], startfile=started.append)
+    assert text == "Opening Settings." and started == ["ms-settings:"]
+    started.clear()
+    text = actions.open_app("whatsapp", env=WIN_ENV, platform="win32",
+                            exists=lambda p: False, which=lambda n: None,
+                            shortcuts=[], startfile=started.append)
+    assert text == "Opening WhatsApp." and started == ["whatsapp:"]
+
+
+def test_open_app_start_menu_shortcut_and_not_found():
+    from pathlib import Path as _P
+    started = []
+    shortcuts = [_P(r"C:\Start\Programs\Zoom Workplace.lnk"),
+                 _P(r"C:\Start\Programs\OBS Studio.lnk")]
+    text = actions.open_app("zoom workplace", env=WIN_ENV, platform="win32",
+                            exists=lambda p: False, which=lambda n: None,
+                            shortcuts=shortcuts, startfile=started.append)
+    assert text == "Opening Zoom Workplace."
+    assert started and started[0].endswith("Zoom Workplace.lnk")
+    text = actions.open_app("watsapp", env=WIN_ENV, platform="win32",
+                            exists=lambda p: False, which=lambda n: None,
+                            shortcuts=[], startfile=lambda t: None)
+    assert text == "Opening WhatsApp."  # fuzzy -> protocol fallback
+    text = actions.open_app("nonexistent app xyz", env=WIN_ENV,
+                            platform="win32", exists=lambda p: False,
+                            which=lambda n: None, shortcuts=[])
+    assert "could not find" in text
+
+
+def test_stop_word_detection_and_echo_guard():
+    paragraph = "The history of Rome is long. Please stop and think about it."
+    assert is_stop_command("stop", paragraph) is False      # my own echo
+    assert is_stop_command("ma stop", paragraph) is True    # addressed to Ma
+    assert is_stop_command("stop stop", paragraph) is True  # repeated = user
+    assert is_stop_command("stop", "A long story about mountains.") is True
+    assert is_stop_command("stop talking", "A long story.") is True
+    assert is_stop_command("quiet", "A long story.") is True
+    assert is_stop_command("enough", "A long story.") is True
+    assert is_stop_command("shut up", "A long story.") is True
+    assert is_stop_command("stop", "A long story.", 0.2) is False  # grace
+    assert is_stop_command("what is that", "A long story.") is False
+    assert is_stop_command("the history of rome is long", paragraph) is False
+
+
+def test_brain_stop_commands(ma):
+    ma.is_speaking = lambda: True
+    reply = ma.handle("stop")
+    assert (reply.intent, reply.action) == ("stop", "stop_speaking")
+    assert ma.handle("stop talking").action == "stop_speaking"
+    assert ma.handle("shut up").action == "stop_speaking"  # not mute anymore
+    ma.is_speaking = lambda: False
+    assert ma.handle("stop").intent == "media"  # not speaking -> media stop
+    assert ma.handle("stop music").intent == "media"
+
+
+def test_speaker_tracks_current_text_for_echo_guard():
+    backend = FakeBackend(block=True)
+    speaker = _speaker([_factory(backend)])
+    speaker.say("A very long paragraph about history.")
+    assert backend.started.wait(timeout=5)
+    assert speaker.is_speaking
+    assert "long paragraph" in speaker.current_text
+    speaker.interrupt()
+    assert speaker.wait_idle(timeout=5)
+    speaker.stop()
+    assert speaker.current_text == ""

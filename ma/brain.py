@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from . import knowledge, skills
+from . import actions, knowledge, skills
 from .calc import CalcError, calculate, convert, format_number
 from .config import Settings
 from .memory import Memory
@@ -24,7 +24,8 @@ COMMAND_WORDS = ["weather", "remind", "reminder", "timer", "calculate", "convert
                  "youtube", "google", "github", "notepad", "calculator",
                  "shutdown", "exit", "temperature", "morning", "notes", "show",
                  "list", "next", "previous", "stop", "sleep", "hide", "dismiss",
-                 "jarvis", "wake"]
+                 "jarvis", "wake", "brave", "whatsapp", "spotify",
+                 "telegram", "discord", "quiet", "enough"]
 _SYNONYMS = [
     (r"^(?:please )?(?:launch|start|run) ", "open "),
     (r"^(?:please )?put on ", "play "),
@@ -32,7 +33,7 @@ _SYNONYMS = [
     (r"\bwhats\b", "what is"), (r"\bwhat's\b", "what is"),
     (r"\bgonna\b", "going to"), (r"\bwanna\b", "want to"),
     (r"\bpls\b", "please"), (r"\bplz\b", "please"),
-    (r"^shut up$", "mute"), (r"^be quiet$", "mute"),
+    # "shut up" / "be quiet" mean stop talking, handled as stop commands.
     (r"\bto do\b", "todo"), (r"\bto-do\b", "todo"),
 ]
 
@@ -110,8 +111,11 @@ HELP = """Here is what I can do — just ask naturally:
 • Notes & tasks: "note buy milk", "add todo finish assignment", "show my todos", "done 2"
 • Reminders: "remind me in 10 minutes to drink water", "remind me at 5 pm to call mom"
 • Timer: "set a timer for 5 minutes"
-• Open: "open youtube", "open github.com", "open notepad", "open vs code"
-• Music & video: "play lofi beats", "search youtube for python tutorial"
+• Open apps for real: "open whatsapp", "open spotify", "open vs code",
+  "open brave", "open file explorer" (plus anything in your Start Menu)
+• Open sites in Brave: "open youtube", "open github.com"
+• Play on YouTube in Brave: "open Paro song in youtube", "play lofi beats"
+• Stop me mid-sentence: just say "stop" while I am talking
 • Media & volume: "pause", "next track", "volume 40", "volume up", "mute"
 • System: "system info", "take a screenshot"
 • Fun: "tell me a joke", "give me a quote"
@@ -128,6 +132,7 @@ class Assistant:
         self._scheduler_stop = threading.Event()
         self._scheduler_thread: threading.Thread | None = None
         self.on_reminder = None  # callable(str) set by UI/CLI
+        self.is_speaking = lambda: False  # set by UI/CLI (stop vs media)
         self._pending_confirm: str | None = None
 
     # -- scheduler -------------------------------------------------------
@@ -230,6 +235,11 @@ class Assistant:
                          "I remember things, run your tasks, and answer questions.", "identity")
         if "how are you" in t:
             return Reply("Running smooth and ready. How are you?", "chat")
+
+        # ---- REAL ACTIONS FIRST: open/play/stop beat theory answers ----
+        action_reply = self._actions(t, original)
+        if action_reply is not None:
+            return action_reply
 
         # memory
         m = re.match(r"remember (?:that )?(?:my )?(.+?) (?:is|are) (.+)$", t)
@@ -335,12 +345,7 @@ class Assistant:
         if "quote" in t or "motivate" in t:
             return Reply(skills.quote(), "quote")
 
-        # media & volume (before open/play so "pause" never opens a site)
-        if t in ("pause", "play", "resume", "stop", "next", "next track", "next song",
-                 "previous", "previous track", "prev"):
-            action = {"next track": "next", "next song": "next",
-                      "previous track": "previous"}.get(t, t)
-            return Reply(skills.media_control(action), "media")
+        # volume
         if t in ("mute", "unmute"):
             return Reply(skills.set_volume(mute=(t == "mute")), "volume")
         m = re.match(r"(?:set )?volume(?: to)? (\d{1,3})$", t)
@@ -351,35 +356,102 @@ class Assistant:
         if t in ("volume down", "decrease volume", "quieter"):
             return Reply(skills.set_volume(delta=-10), "volume")
 
-        # play / search / open
-        m = re.match(r"play (.+)$", original, re.IGNORECASE)
-        if m:
-            return Reply(skills.youtube_search(m.group(1).strip(), music=True), "music")
-        m = re.match(r"search youtube(?: for)? (.+)$", original, re.IGNORECASE)
-        if m:
-            return Reply(skills.youtube_search(m.group(1).strip()), "youtube")
-        m = re.match(r"open (.+)$", original, re.IGNORECASE)
-        if m:
-            target = m.group(1).strip()
-            if target.lower() in skills.SITES or skills.valid_url(target):
-                return Reply(skills.open_site(target), "open")
-            return Reply(skills.open_app(target), "open")
-        m = re.match(r"(?:search(?: the web)?(?: for)?|google) (.+)$", original, re.IGNORECASE)
-        if m:
-            query = m.group(1).strip()
-            if s.allow_network:
-                answer = knowledge.duckduckgo_answer(query) or \
-                    knowledge.wikipedia_answer(query)
-                if answer:
-                    return Reply(answer, "search")
-            return Reply(skills.web_search(query), "search")
-
         # knowledge questions
         if re.match(r"(who|what|where|when|why|how|define|explain|tell me about)\b", t):
             return self._knowledge(original)
 
         # free chat: Gemini if configured, else knowledge, else honest
         return self._knowledge(original)
+
+
+    # -- real actions: play / open / stop (never theory) -------------------
+    def _actions(self, t: str, original: str) -> Reply | None:
+        """Action commands, checked before knowledge/Gemini so 'open Paro
+        song in youtube' plays the song instead of explaining Paro."""
+        browser = getattr(self.settings, "browser", "brave")
+        # Strip polite wrappers: "can you open...", "please play..."
+        text = re.sub(r"^(?:please\s+|can you\s+|could you\s+|will you\s+|"
+                      r"i want to\s+|i wanna\s+)", "", original.strip(),
+                      flags=re.IGNORECASE)
+        low = text.lower().strip(" .!")
+
+        # Stop talking (mid-paragraph barge-in). Bare "stop" while I am
+        # speaking stops my voice; otherwise it is a media stop.
+        if low in ("stop talking", "stop speaking", "quiet", "be quiet",
+                   "enough", "shut up", "stop it", "please stop"):
+            return Reply("Stopped.", "stop", action="stop_speaking")
+        if low == "stop":
+            if self.is_speaking():
+                return Reply("Stopped.", "stop", action="stop_speaking")
+            return Reply(skills.media_control("stop"), "media")
+
+        # Media transport (exact phrases only).
+        if low in ("pause", "resume", "next", "next track", "next song",
+                   "previous", "previous track", "prev", "stop music",
+                   "stop video", "pause music", "pause video"):
+            action = {"next track": "next", "next song": "next",
+                      "previous track": "previous", "stop music": "stop",
+                      "stop video": "stop", "pause music": "pause",
+                      "pause video": "pause"}.get(low, low)
+            return Reply(skills.media_control(action), "media")
+        if low == "play":
+            return Reply(skills.media_control("play"), "media")
+
+        # YouTube play: "open/play/watch <song> in/on youtube",
+        # "play <song>", "open <song> song", "youtube play <song>".
+        query = None
+        m = re.match(r"(?:open|play|watch|listen to)\s+(.+?)\s+"
+                     r"(?:in|on)\s+youtube(?:\s+in\s+brave(?:\s+browser)?)?$",
+                     text, re.IGNORECASE)
+        if m:
+            query = m.group(1)
+        if query is None:
+            m = re.match(r"(?:youtube\s+)?(?:play|watch|listen to)\s+(.+)$",
+                         text, re.IGNORECASE)
+            if m:
+                query = re.sub(r"\s+(?:in|on)\s+youtube$", "", m.group(1),
+                               flags=re.IGNORECASE)
+        if query is None:
+            m = re.match(r"open\s+(.+\s(?:song|video|music))$", text,
+                         re.IGNORECASE)
+            if m and actions.match_app(m.group(1)) is None:
+                query = m.group(1)
+        if query is not None:
+            query = re.sub(r"\s+please$", "", query.strip(), flags=re.IGNORECASE)
+            return Reply(actions.play_youtube(query, browser=browser),
+                         "youtube_play")
+        m = re.match(r"search youtube(?: for)? (.+)$", text, re.IGNORECASE)
+        if m:
+            return Reply(actions.youtube_search(m.group(1).strip(),
+                                                browser=browser), "youtube")
+
+        # Open an app or a site, for real.
+        m = re.match(r"open\s+(.+)$", text, re.IGNORECASE)
+        if m:
+            target = re.sub(r"\s+please$", "", m.group(1).strip(),
+                            flags=re.IGNORECASE)
+            low_target = target.lower()
+            # "open whatsapp/spotify" means the app, not the website;
+            # "open whatsapp web" means the site.
+            if not low_target.endswith(" web") and \
+                    actions.match_app(target) is not None:
+                return Reply(actions.open_app(target), "open")
+            if low_target in actions.SITES or actions.valid_url(target):
+                return Reply(actions.open_site(target, browser=browser), "open")
+            return Reply(actions.open_app(target), "open")
+
+        # Web search in Brave (answer inline only for plain questions).
+        m = re.match(r"(?:search(?: the web)?(?: for)?|google)\s+(.+)$",
+                     text, re.IGNORECASE)
+        if m:
+            query = m.group(1).strip()
+            if self.settings.allow_network:
+                answer = knowledge.duckduckgo_answer(query) or \
+                    knowledge.wikipedia_answer(query)
+                if answer:
+                    return Reply(answer, "search")
+            return Reply(actions.web_search(query, browser=browser), "search")
+        return None
 
     def _reminder(self, t: str, original: str) -> Reply:
         is_timer = "timer" in t

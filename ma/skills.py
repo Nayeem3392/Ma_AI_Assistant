@@ -1,44 +1,18 @@
-"""Skills: safe system actions. Everything optional/lazy; nothing shell-injectable."""
+"""Skills: media, volume, system info, fun. Real open/play actions
+live in ma/actions.py and are re-exported here. Nothing shell-injectable."""
 from __future__ import annotations
 
 import os
 import platform
 import random
-import re
-import subprocess
 import sys
-import urllib.parse
-import webbrowser
 from pathlib import Path
 
-SITES = {
-    "youtube": "https://www.youtube.com", "google": "https://www.google.com",
-    "github": "https://github.com", "gmail": "https://mail.google.com",
-    "chatgpt": "https://chatgpt.com", "instagram": "https://www.instagram.com",
-    "twitter": "https://x.com", "x": "https://x.com",
-    "facebook": "https://www.facebook.com", "whatsapp": "https://web.whatsapp.com",
-    "spotify": "https://open.spotify.com", "netflix": "https://www.netflix.com",
-    "amazon": "https://www.amazon.in", "flipkart": "https://www.flipkart.com",
-    "wikipedia": "https://en.wikipedia.org", "maps": "https://maps.google.com",
-    "stackoverflow": "https://stackoverflow.com", "linkedin": "https://www.linkedin.com",
-}
+# Real actions live in ma/actions.py (Brave playback, real app launching);
+# re-exported here so existing imports keep working.
+from .actions import (SITES, open_app, open_site, play_youtube, valid_url,
+                      web_search, youtube_search)  # noqa: F401
 
-# Allowlisted desktop apps per OS. Values are argv lists — never a shell string.
-APPS: dict[str, dict[str, list[str]]] = {
-    "win32": {"notepad": ["notepad.exe"], "calculator": ["calc.exe"],
-              "calc": ["calc.exe"], "paint": ["mspaint.exe"],
-              "explorer": ["explorer.exe"], "files": ["explorer.exe"],
-              "cmd": ["cmd.exe"], "terminal": ["wt.exe"],
-              "vs code": ["code"], "vscode": ["code"], "code": ["code"],
-              "chrome": ["chrome"], "edge": ["msedge"],
-              "settings": ["cmd", "/c", "start", "ms-settings:"]},
-    "linux": {"calculator": ["gnome-calculator"], "files": ["xdg-open", str(Path.home())],
-              "vs code": ["code"], "vscode": ["code"], "code": ["code"],
-              "terminal": ["gnome-terminal"]},
-    "darwin": {"calculator": ["open", "-a", "Calculator"],
-               "files": ["open", str(Path.home())],
-               "vs code": ["code"], "code": ["code"]},
-}
 
 JOKES = [
     "Why do programmers prefer dark mode? Because light attracts bugs.",
@@ -56,60 +30,6 @@ QUOTES = [
     "Discipline equals freedom. — Jocko Willink",
     "Stay hungry, stay foolish. — Steve Jobs",
 ]
-
-
-def valid_url(url: str) -> str | None:
-    """Return a safe https URL or None. Blocks shell metachars and odd schemes."""
-    url = url.strip()
-    if any(c in url for c in ' \t\n\r"\'`$;&|<>\\'):
-        return None
-    if not url.startswith(("http://", "https://")):
-        if re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+(/[a-z0-9\-._~!$&'()*+,;=:@%/?#]*)?",
-                        url, re.IGNORECASE):
-            url = "https://" + url
-        else:
-            return None
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        return None
-    return url
-
-
-def open_site(target: str) -> str:
-    key = target.strip().lower()
-    url = SITES.get(key) or valid_url(target)
-    if not url:
-        return (f"I do not have '{target}' in my safe site list. "
-                "Try a known site like YouTube or GitHub, or give me a full web address.")
-    webbrowser.open(url)
-    return f"Opening {key if key in SITES else url}."
-
-
-def open_app(name: str) -> str:
-    key = name.strip().lower()
-    argv = APPS.get(sys.platform, {}).get(key)
-    if not argv:
-        known = ", ".join(sorted(APPS.get(sys.platform, {}))) or "none on this system"
-        return f"I cannot open '{name}' safely. Apps I know here: {known}."
-    try:
-        subprocess.Popen(argv, shell=False,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except (OSError, FileNotFoundError):
-        return f"I tried, but {key} does not seem to be installed."
-    return f"Opening {key}."
-
-
-def youtube_search(query: str, music: bool = False) -> str:
-    q = urllib.parse.quote_plus(query)
-    url = (f"https://music.youtube.com/search?q={q}" if music
-           else f"https://www.youtube.com/results?search_query={q}")
-    webbrowser.open(url)
-    return f"{'Playing search' if music else 'Searching YouTube'} for {query}."
-
-
-def web_search(query: str) -> str:
-    webbrowser.open("https://www.google.com/search?q=" + urllib.parse.quote_plus(query))
-    return f"Searching the web for {query}."
 
 
 def system_info() -> str:

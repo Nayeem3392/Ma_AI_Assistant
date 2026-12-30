@@ -35,6 +35,7 @@ class Settings:
     voice_enabled: bool = True
     start_awake: bool = False
     stt_language: str = "en-IN"
+    browser: str = "brave"  # brave | chrome | edge | default (MA_BROWSER)
     tts_rate: int = 175
     tts_voice: str = ""
     data_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "data")
@@ -57,6 +58,7 @@ class Settings:
             voice_enabled=os.environ.get("MA_VOICE", "1") not in ("0", "false", "no"),
             start_awake=os.environ.get("MA_START_AWAKE", "") in ("1", "true", "yes"),
             stt_language=os.environ.get("MA_STT_LANGUAGE", "en-IN") or "en-IN",
+            browser=(os.environ.get("MA_BROWSER", "brave") or "brave").lower(),
             tts_rate=int(os.environ.get("MA_TTS_RATE", "175") or 175),
             tts_voice=os.environ.get("MA_TTS_VOICE", ""),
             data_dir=Path(data) if data else PROJECT_ROOT / "data",
