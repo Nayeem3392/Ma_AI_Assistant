@@ -1,4 +1,4 @@
-"""Command line: python -m ma --text | --voice | --hud  (or one-shot command)."""
+"""Command line: python -m ma --text | --voice | --hud | --voice-test | --doctor."""
 from __future__ import annotations
 
 import argparse
@@ -8,7 +8,7 @@ import time
 from .brain import Assistant
 from .presence import PresenceController
 from .config import Settings
-from .voice import Listener, Speaker
+from .voice import Listener, Speaker, doctor_lines, run_voice_test
 
 BANNER = """
 ╔══════════════════════════════════════╗
@@ -33,6 +33,7 @@ def run_text(assistant: Assistant, speaker: Speaker) -> int:
         print(f"Ma: {reply.text}")
         speaker.say(reply.text)
         if reply.exit:
+            speaker.wait_idle(timeout=15)
             return 0
 
 
@@ -66,6 +67,7 @@ def run_voice(assistant: Assistant, speaker: Speaker) -> int:
         if decision.action == "exit":
             print("Ma: Shutting down. Goodbye.")
             speaker.say("Shutting down. Goodbye.")
+            speaker.wait_idle(timeout=15)
             return 0
         if decision.action == "hide":
             print("Ma: Going to sleep. Call Ma or Jarvis when you need me.")
@@ -82,19 +84,47 @@ def run_voice(assistant: Assistant, speaker: Speaker) -> int:
         if reply.action == "hide":
             presence.sleep()
         if reply.exit:
+            speaker.wait_idle(timeout=15)
             return 0
 
-def main(argv: list[str] | None = None) -> int:
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ma", description="Ma AI Assistant")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--text", action="store_true", help="terminal chat (default)")
     mode.add_argument("--voice", action="store_true", help="microphone + speech")
     mode.add_argument("--hud", action="store_true", help="Jarvis HUD window")
+    mode.add_argument("--voice-test", action="store_true",
+                      help="test every speech backend out loud and report PASS/FAIL")
+    mode.add_argument("--doctor", action="store_true",
+                      help="check mic, speech, TTS backends and Gemini key, then voice-test")
     parser.add_argument("--no-voice", action="store_true", help="disable speech output")
     parser.add_argument("command", nargs="*", help="one-shot command, e.g. what time is it")
-    args = parser.parse_args(argv)
+    return parser
 
+
+def run_voice_test_command(settings: Settings) -> int:
+    name = settings.user_name or "Nayeem"
+    phrase = f"Hello {name}, I am {settings.name}. Voice test successful."
+    print(f'Testing speech backends — listen for: "{phrase}"')
+    return run_voice_test(phrase, rate=settings.tts_rate, voice=settings.tts_voice)
+
+
+def run_doctor(settings: Settings) -> int:
+    print("Ma doctor — checking voice, mic and setup:")
+    for line in doctor_lines(settings):
+        print(f"  {line}")
+    print()
+    return run_voice_test_command(settings)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
     settings = Settings.from_env()
+    if args.voice_test:
+        return run_voice_test_command(settings)
+    if args.doctor:
+        return run_doctor(settings)
     assistant = Assistant(settings)
     speaker = Speaker(enabled=settings.voice_enabled and not args.no_voice,
                       rate=settings.tts_rate, voice=settings.tts_voice)
@@ -104,6 +134,7 @@ def main(argv: list[str] | None = None) -> int:
         reply = assistant.handle(" ".join(args.command))
         print(reply.text)
         speaker.say(reply.text)
+        speaker.wait_idle(timeout=30)  # do not exit before Ma finishes speaking
         return 0
     if args.hud:
         from .hud import run_hud

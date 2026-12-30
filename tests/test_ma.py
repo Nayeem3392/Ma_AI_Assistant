@@ -247,3 +247,169 @@ def test_brain_ambiguous_exit_confirms(ma):
     assert ma.handle("sleep").action == "hide"  # choosing sleep instead
     ma.handle("exit")
     assert ma.handle("yes").exit is True
+
+
+# -- TTS fallback chain: Ma must never fail silently -------------------------
+import threading as _threading
+
+from ma.voice import (BackendUnavailable, Speaker, doctor_lines,
+                      powershell_command, run_voice_test, sapi_rate)
+
+
+class FakeBackend:
+    def __init__(self, name="fake", label="Fake", fail_prepare=False,
+                 fail_speak=False, block=False):
+        self.name, self.label = name, label
+        self.fail_prepare, self.fail_speak, self.block = fail_prepare, fail_speak, block
+        self.spoken, self.interrupted, self.closed = [], False, False
+        self.started = _threading.Event()
+
+    def prepare(self):
+        if self.fail_prepare:
+            raise BackendUnavailable(f"{self.label} not installed")
+
+    def speak(self, chunk, interrupt):
+        self.started.set()
+        if self.fail_speak:
+            raise RuntimeError("engine exploded")
+        if self.block:
+            interrupt.wait(timeout=5)
+            return
+        self.spoken.append(chunk)
+
+    def interrupt(self):
+        self.interrupted = True
+
+    def close(self):
+        self.closed = True
+
+
+def _factory(backend):
+    return (backend.name, backend.label, lambda rate, voice: backend)
+
+
+def _speaker(factories, logs=None):
+    return Speaker(enabled=True, backend_factories=factories,
+                   log=(logs.append if logs is not None else lambda msg: None))
+
+
+def test_tts_fallback_chain_reaches_working_backend():
+    logs = []
+    broken = FakeBackend("pyttsx3", "pyttsx3", fail_prepare=True)
+    exploding = FakeBackend("sapi", "SAPI", fail_speak=True)
+    working = FakeBackend("powershell", "PowerShell speech")
+    speaker = _speaker([_factory(broken), _factory(exploding),
+                        _factory(working)], logs)
+    assert speaker.say("Hello Nayeem. I am Ma.")
+    assert speaker.wait_idle(timeout=5)
+    speaker.stop()
+    assert working.spoken == ["Hello Nayeem.", "I am Ma."]
+    assert speaker.status == "Voice: on (PowerShell speech)"
+    assert speaker.backend_name == "powershell" and speaker.available
+    assert any("pyttsx3 unavailable" in line for line in logs)
+    assert any("SAPI failed" in line for line in logs)
+
+
+def test_tts_all_backends_fail_is_loud_not_silent():
+    logs = []
+    speaker = _speaker([_factory(FakeBackend("a", "A", fail_prepare=True)),
+                        _factory(FakeBackend("b", "B", fail_speak=True))], logs)
+    statuses = []
+    speaker.on_status = statuses.append
+    assert speaker.say("Hello?")
+    assert speaker.wait_idle(timeout=5)
+    assert speaker.status.startswith("Voice: OFF")
+    assert "requirements-windows.txt" in speaker.status
+    assert "--voice-test" in speaker.status
+    assert speaker.error and not speaker.available
+    assert statuses and statuses[-1] == speaker.status
+    assert speaker.say("Anyone there?") is False  # not queued forever
+    assert any("Voice: OFF" in line for line in logs)
+    speaker.stop()
+
+
+def test_say_queues_before_engine_ready():
+    gate = _threading.Event()
+    spoken = []
+
+    class SlowBackend(FakeBackend):
+        def prepare(self):
+            gate.wait(timeout=5)  # engine still starting
+
+        def speak(self, chunk, interrupt):
+            spoken.append(chunk)
+
+    speaker = _speaker([_factory(SlowBackend())])
+    assert speaker.say("Yes? I am listening.")  # greeting before ready
+    assert speaker.say("Second line.")
+    gate.set()
+    assert speaker.wait_idle(timeout=5)
+    speaker.stop()
+    assert spoken == ["Yes?", "I am listening.", "Second line."]
+
+
+def test_speaker_interrupt_drops_queue():
+    backend = FakeBackend(block=True)
+    speaker = _speaker([_factory(backend)])
+    speaker.say("A very long speech.")
+    assert backend.started.wait(timeout=5)
+    speaker.say("Queued and should be dropped.")
+    speaker.interrupt()
+    assert backend.interrupted
+    assert speaker.wait_idle(timeout=5)
+    speaker.stop()
+    assert backend.spoken == []
+
+
+def test_speaker_disabled_status():
+    speaker = Speaker(enabled=False, log=lambda msg: None)
+    assert speaker.start() is False
+    assert speaker.say("hello") is False
+    assert speaker.status == "Voice: OFF (disabled in settings)"
+
+
+def test_voice_test_reports_pass_fail_skip():
+    lines = []
+    factories = [_factory(FakeBackend("pyttsx3", "pyttsx3", fail_prepare=True)),
+                 _factory(FakeBackend("sapi", "SAPI")),
+                 _factory(FakeBackend("powershell", "PowerShell speech"))]
+    phrase = "Hello Nayeem, I am Ma. Voice test successful."
+    assert run_voice_test(phrase, factories=factories, out=lines.append) == 0
+    text = "\n".join(lines)
+    assert "FAIL" in text and "PASS" in text and "SKIP" in text
+    assert factories[1][2](175, "").spoken == [phrase]
+
+
+def test_voice_test_all_fail_returns_1():
+    lines = []
+    factories = [_factory(FakeBackend("a", "A", fail_prepare=True))]
+    assert run_voice_test("hi", factories=factories, out=lines.append) == 1
+    assert "FAILED" in "\n".join(lines)
+    assert "requirements-windows.txt" in "\n".join(lines)
+
+
+def test_cli_voice_test_and_doctor_parsing():
+    from ma.cli import build_parser
+    assert build_parser().parse_args(["--voice-test"]).voice_test is True
+    assert build_parser().parse_args(["--doctor"]).doctor is True
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["--voice-test", "--doctor"])
+
+
+def test_doctor_never_prints_key_value(tmp_path):
+    settings = Settings(gemini_api_key="SECRET-VALUE-123", data_dir=tmp_path)
+    lines = doctor_lines(settings, factories=[])
+    text = "\n".join(lines)
+    assert "Gemini key: present" in text
+    assert "SECRET-VALUE-123" not in text
+    settings.gemini_api_key = ""
+    assert "Gemini key: not set" in "\n".join(doctor_lines(settings, factories=[]))
+
+
+def test_sapi_rate_and_powershell_stdin_safety():
+    assert sapi_rate(175) == 0
+    assert sapi_rate(10000) == 10 and sapi_rate(-1000) == -10
+    command = powershell_command(175)
+    if command is not None:  # text travels via stdin, never in the command
+        assert "System.Speech" in command[-1]
+        assert "ReadToEnd" in command[-1]

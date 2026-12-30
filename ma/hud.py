@@ -52,6 +52,7 @@ class Hud:
         self._voice_stop = threading.Event()
         self._voice_thread: threading.Thread | None = None
         self._no_mic_warned = False
+        self._voice_warned = False
         self._exiting = False
 
         # Mini orb window (the always-present face of Ma).
@@ -89,6 +90,9 @@ class Hud:
         self.assistant.start_scheduler()
         self.speaker.on_speaking = lambda on: self._events.put(
             ("state", "speaking" if on else "", ""))
+        self.speaker.on_status = lambda status: self._events.put(
+            ("voice_status", status, ""))
+        self._voice_status_changed(self.speaker.status)
         # Ctrl+Alt+M toggles presence while the app has focus.
         for window in (self.root, self.hud):
             window.bind_all("<Control-Alt-m>", lambda _e: self._toggle())
@@ -128,6 +132,9 @@ class Hud:
         self.status = tk.Label(self.hud, text="● IDLE — ready", fg=MUTED, bg=BG,
                                font=("Segoe UI", 9, "bold"))
         self.status.pack()
+        self.voice_status = tk.Label(self.hud, text=self.speaker.status,
+                                     fg=MUTED, bg=BG, font=("Segoe UI", 8))
+        self.voice_status.pack()
 
         chips = tk.Frame(self.hud, bg=BG)
         chips.pack(fill="x", padx=14, pady=8)
@@ -197,13 +204,26 @@ class Hud:
         menu.add_command(label="Exit", command=self._exit)
         menu.tk_popup(event.x_root, event.y_root)
 
+    def _voice_status_changed(self, status: str) -> None:
+        self.voice_status.configure(
+            text=status,
+            fg="#34d399" if status.startswith("Voice: on")
+            else "#f87171" if status.startswith("Voice: OFF") else MUTED)
+        if "could not start" in status and not self._voice_warned:
+            self._voice_warned = True
+            self._say("Ma", "I cannot speak out loud yet — " + status +
+                      " You can also test in a terminal: "
+                      "python -m ma --voice-test")
+
     def _toggle_voice(self) -> None:
         self.voice_on = not self.voice_on
         self.speaker.enabled = self.voice_on
         if self.voice_on:
-            self.speaker.start()
+            self._voice_warned = False
+            self.speaker.start()  # retries the whole fallback chain
             self._start_voice_loop()
             self._say("Ma", "Voice on. Call Ma or Jarvis.")
+            self.speaker.say("Voice on.")
         else:
             self.speaker.interrupt()
             self._say("Ma", "Voice off. Click the orb or type to talk to me.")
@@ -330,6 +350,8 @@ class Hud:
                             "typing works fully meanwhile.")
             return
         self.voice_on = True
+        self.speaker.enabled = True
+        self.speaker.start()
         self.speaker.interrupt()  # barge-in
         self._set_state("listening")
         self._start_voice_loop()
@@ -537,6 +559,8 @@ class Hud:
                         self._set_state("listening" if self._voice_active() else "idle")
                     else:
                         self._set_state("asleep")
+                elif kind == "voice_status":
+                    self._voice_status_changed(payload)
                 elif kind == "heard":
                     self._handle_heard(payload)
                 elif kind == "exit":

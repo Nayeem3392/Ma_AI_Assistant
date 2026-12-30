@@ -71,7 +71,27 @@ Other modes:
 python -m ma --text              # terminal chat
 python -m ma --hud               # HUD window
 python -m ma what time is it     # one-shot command
+python -m ma --voice-test        # hear Ma + PASS/FAIL per speech backend
+python -m ma --doctor            # check mic, speech, TTS, Gemini key
 ```
+
+## No voice? Fix it in one minute
+
+Ma speaks through a fallback chain — **pyttsx3 → Windows SAPI →
+PowerShell speech** (built into Windows, no installs needed) — and the HUD
+status line always shows which one is live, e.g. `Voice: on (SAPI)` or
+`Voice: OFF — ...` with the reason. If you cannot hear Ma:
+
+```powershell
+pip install -r requirements-windows.txt
+python -m ma --voice-test
+```
+
+You should hear *"Hello Nayeem, I am Ma. Voice test successful."* and see
+PASS for the backend that spoke. Still silent? `python -m ma --doctor`
+checks the microphone, speech recognition, every TTS backend and the
+Gemini key, and Windows Settings → System → Sound controls the output
+device and volume.
 
 ## Setup (.env)
 
@@ -105,10 +125,10 @@ ma/
   skills.py         safe actions (allowlisted sites & apps, media, volume)
   knowledge.py      Gemini -> DuckDuckGo -> Wikipedia -> honest offline
   calc.py           safe AST calculator + unit conversion
-  voice.py          queued interruptible TTS + calibrated STT
+  voice.py          TTS fallback chain (pyttsx3/SAPI/PowerShell) + STT
   hud.py            mini orb + summonable arc-reactor HUD (~60 fps)
   presence.py       summon/sleep state machine (wake names, debounce)
-  cli.py            --text / --voice / --hud
+  cli.py            --text / --voice / --hud / --voice-test / --doctor
 tests/test_ma.py    headless tests (no Windows/mic/network needed)
 ```
 
