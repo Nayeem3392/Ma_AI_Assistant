@@ -458,8 +458,8 @@ def doctor_lines(settings, factories=None) -> list[str]:
         import yt_dlp  # noqa: F401
         lines.append("YouTube direct play: ok (yt-dlp installed)")
     except ImportError:
-        lines.append("YouTube direct play: yt-dlp MISSING — songs open as "
-                     "search results (pip install -r requirements-windows.txt)")
+        lines.append("YouTube direct play: ok via search-page parsing "
+                     "(yt-dlp optional backup)")
     return lines
 
 
@@ -821,54 +821,326 @@ def is_stop_command(transcript: str, spoken_text: str = "",
 
 
 class Listener:
-    """Speech recognition with cached calibration (not re-done every listen)."""
+    """Speech recognition built to run for hours without dying.
 
-    CALIBRATION_TTL = 120.0  # seconds
+    Reliability rules (the "stop stop and it doesn't listen" fix):
+    * the microphone is reopened for EVERY listen — a wedged PyAudio
+      stream can never poison later listens;
+    * EVERY exception is caught (PyAudio/OSError/RequestError/unknown
+      speech/timeouts): listen() never raises into the voice loop;
+    * recognition runs in a supervised thread with a hard timeout, so a
+      hung network call to the recogniser cannot block listening for
+      minutes — it is abandoned and the next listen proceeds;
+    * after failures the recogniser is rebuilt and the room recalibrated,
+      with capped energy threshold (calibrating while a song plays used
+      to push the threshold so high that "stop" was never heard);
+    * exponential-ish backoff between failed attempts, heartbeat/status
+      exposed for the HUD ("Listening…", "Listening restarted…").
+    """
 
-    def __init__(self, language: str = "en-IN"):
+    CALIBRATION_TTL = 90.0        # seconds between room recalibrations
+    MAX_ENERGY_THRESHOLD = 1200   # cap: loud rooms/music must not deafen Ma
+    MIN_ENERGY_THRESHOLD = 50
+
+    def __init__(self, language: str = "en-IN", sr_module=None,
+                 microphone_factory=None, recognizer_factory=None,
+                 clock=time.monotonic, sleep=time.sleep, log=None,
+                 recognition_timeout: float = 8.0):
         self.language = language or "en-IN"
         self.available = False
         self.error: str | None = None
+        self.status = "Listening: starting…"
+        self.heartbeat_at = clock()
+        self.consecutive_errors = 0
+        self.total_listens = 0
+        self._clock, self._sleep = clock, sleep
+        self._log = log or (lambda msg: print(msg, flush=True))
+        self._recognition_timeout = recognition_timeout
+        self._microphone_factory = microphone_factory
+        self._recognizer_factory = recognizer_factory
         self._recognizer = None
         self._calibrated_at = 0.0
+        if sr_module is not None:
+            self._sr = sr_module
+        else:
+            try:
+                import speech_recognition as sr
+                self._sr = sr
+            except ImportError as exc:
+                self._sr = None
+                self.error = f"SpeechRecognition not installed ({exc})"
+                self.status = "Listening: OFF (speech recognition missing)"
+                return
         try:
-            import speech_recognition as sr
-            self._sr = sr
-            self._recognizer = sr.Recognizer()
-            self._recognizer.dynamic_energy_threshold = True
-            self._recognizer.energy_threshold = 300
-            self._recognizer.pause_threshold = 0.7
-            self._recognizer.non_speaking_duration = 0.4
+            self._recognizer = self._new_recognizer()
             self.available = True
-        except ImportError as exc:
-            self._sr = None
-            self.error = f"SpeechRecognition not installed ({exc})"
+            self.status = "Listening…"
+        except Exception as exc:  # never die in the constructor
+            self.error = f"recogniser failed to start: {exc}"
+            self.status = f"Listening: OFF ({self.error})"
 
-    def _calibrate(self, source) -> None:
-        if time.time() - self._calibrated_at < self.CALIBRATION_TTL:
-            return
-        self._recognizer.adjust_for_ambient_noise(source, duration=0.6)
-        self._calibrated_at = time.time()
+    # -- internals ---------------------------------------------------------
+    def _new_recognizer(self):
+        recognizer = (self._recognizer_factory() if self._recognizer_factory
+                      else self._sr.Recognizer())
+        recognizer.dynamic_energy_threshold = False  # no slow drift deafness
+        recognizer.energy_threshold = 300
+        recognizer.pause_threshold = 0.6
+        recognizer.non_speaking_duration = 0.35
+        return recognizer
 
-    def _listen_once(self, timeout: float, phrase_limit: float) -> str | None:
+    def _reset_recognizer(self) -> None:
         try:
-            with self._sr.Microphone() as source:
-                self._calibrate(source)
-                audio = self._recognizer.listen(
-                    source, timeout=timeout, phrase_time_limit=phrase_limit)
-            text = self._recognizer.recognize_google(audio, language=self.language)
-            return text.strip() or None
-        except Exception:
-            return None
+            self._recognizer = self._new_recognizer()
+        except Exception as exc:
+            self.error = f"recogniser rebuild failed: {exc}"
+        self._calibrated_at = 0.0
 
-    def listen(self, timeout: float = 6.0, phrase_limit: float = 14.0,
+    def _microphone(self):
+        if self._microphone_factory is not None:
+            return self._microphone_factory()
+        return self._sr.Microphone()
+
+    def _beat(self, status: str | None = None) -> None:
+        self.heartbeat_at = self._clock()
+        if status:
+            self.status = status
+
+    def _calibrate(self, source, force: bool = False) -> None:
+        if not force and self._clock() - self._calibrated_at < self.CALIBRATION_TTL:
+            return
+        try:
+            self._recognizer.adjust_for_ambient_noise(source, duration=0.5)
+        except Exception:
+            pass  # calibration is best-effort; listening still proceeds
+        # Cap the threshold: calibrating over music/speech must not make
+        # Ma deaf to a normal speaking voice afterwards.
+        try:
+            threshold = float(self._recognizer.energy_threshold)
+            self._recognizer.energy_threshold = max(
+                self.MIN_ENERGY_THRESHOLD,
+                min(self.MAX_ENERGY_THRESHOLD, threshold))
+        except Exception:
+            pass
+        self._calibrated_at = self._clock()
+
+    def _recognize(self, audio) -> str | None:
+        """Recognise with a hard timeout; a hung network call is abandoned
+        (daemon thread) instead of blocking the voice loop for minutes."""
+        outcome: dict = {}
+
+        def target() -> None:
+            try:
+                outcome["text"] = self._recognizer.recognize_google(
+                    audio, language=self.language)
+            except BaseException as exc:  # reported, never propagated raw
+                outcome["error"] = exc
+
+        worker = threading.Thread(target=target, name="ma-stt",
+                                  daemon=True)
+        worker.start()
+        worker.join(timeout=self._recognition_timeout)
+        if worker.is_alive():
+            raise TimeoutError(
+                f"speech recognition timed out after "
+                f"{self._recognition_timeout:.0f}s")
+        if "error" in outcome:
+            raise outcome["error"]
+        text = (outcome.get("text") or "").strip()
+        return text or None
+
+    def _is_normal_miss(self, exc: BaseException) -> bool:
+        """Silence / unintelligible speech is normal, not an error."""
+        names = {type(exc).__name__}
+        for attr in ("WaitTimeoutError", "UnknownValueError"):
+            cls = getattr(self._sr, attr, None)
+            if cls is not None and isinstance(exc, cls):
+                return True
+        return bool(names & {"WaitTimeoutError", "UnknownValueError"})
+
+    def _listen_once(self, timeout: float, phrase_limit: float,
+                     force_calibrate: bool = False) -> str | None:
+        self._beat("Listening…")
+        # Fresh microphone stream every time: PyAudio streams wedge.
+        with self._microphone() as source:
+            self._calibrate(source, force=force_calibrate)
+            audio = self._recognizer.listen(
+                source, timeout=timeout, phrase_time_limit=phrase_limit)
+        self._beat("Listening… (understanding)")
+        text = self._recognize(audio)
+        self._beat("Listening…")
+        return text
+
+    def listen(self, timeout: float = 5.0, phrase_limit: float = 14.0,
                retry: bool = True) -> str | None:
-        """Blocking — call from a worker thread. Re-asks once on a miss."""
+        """Blocking — call from a worker thread. NEVER raises.
+
+        Retries once with a rebuilt recogniser + fresh calibration after
+        a real error; backs off briefly so a broken mic cannot spin.
+        """
         if not self.available:
             return None
-        text = self._listen_once(timeout, phrase_limit)
-        if text is None and retry:
-            # One fallback pass with fresh calibration (room may have changed).
-            self._calibrated_at = 0.0
-            text = self._listen_once(timeout, phrase_limit)
-        return text
+        attempts = 2 if retry else 1
+        for attempt in range(attempts):
+            self.total_listens += 1
+            self._beat("Listening…")
+            try:
+                text = self._listen_once(
+                    timeout, phrase_limit,
+                    force_calibrate=(attempt > 0))
+                self.consecutive_errors = 0
+                self.error = None
+                self._beat("Listening…")
+                return text
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException as exc:
+                if self._is_normal_miss(exc):
+                    self.consecutive_errors = 0
+                    self._beat("Listening…")
+                    return None
+                self.consecutive_errors += 1
+                self.error = f"{type(exc).__name__}: {exc}"
+                self._log(f"[Ma listening] error "
+                          f"#{self.consecutive_errors}: {self.error} — "
+                          f"rebuilding recogniser and retrying")
+                self._reset_recognizer()
+                self._beat("Listening restarted…")
+                if attempt + 1 < attempts:
+                    # Exponential-ish backoff, capped, never a busy spin.
+                    self._sleep(min(2.0, 0.25 * (2 ** self.consecutive_errors)))
+        self._beat("Listening…")
+        return None
+
+
+class VoiceLoopSupervisor:
+    """Watchdog for the background voice loop.
+
+    The worker runs ``step(beat)`` repeatedly; every step must heartbeat.
+    If the heartbeat goes stale (mic/recognition hung) or the worker
+    thread dies, the watchdog starts a replacement generation and the
+    old worker exits when it eventually returns. Exceptions inside a
+    step are caught, logged and backed off — the loop survives hours,
+    broken mics and network stalls. Status is exposed for the HUD.
+    """
+
+    def __init__(self, step, status_callback=None, log=None,
+                 heartbeat_timeout: float = 25.0,
+                 check_interval: float = 1.0, clock=time.monotonic,
+                 sleep=time.sleep):
+        self._step = step
+        self._status_callback = status_callback
+        self._log = log or (lambda msg: print(msg, flush=True))
+        self.heartbeat_timeout = heartbeat_timeout
+        self.check_interval = check_interval
+        self._clock, self._sleep = clock, sleep
+        self.status = "Listening: starting…"
+        self.heartbeat_at = clock()
+        self.restarts = 0
+        self.errors = 0
+        self._generation = 0
+        self._stop = threading.Event()
+        self._worker: threading.Thread | None = None
+        self._watchdog: threading.Thread | None = None
+        self._lock = threading.Lock()
+
+    # -- status / heartbeat --------------------------------------------------
+    def _set_status(self, status: str) -> None:
+        if status != self.status:
+            self.status = status
+            self._log(f"[Ma listening] {status}")
+            if self._status_callback:
+                try:
+                    self._status_callback(status)
+                except Exception:
+                    pass
+
+    def beat(self, status: str | None = None) -> None:
+        self.heartbeat_at = self._clock()
+        if status:
+            self._set_status(status)
+
+    # -- worker ---------------------------------------------------------------
+    def _run_worker(self, generation: int) -> None:
+        consecutive = 0
+        while not self._stop.is_set() and generation == self._generation:
+            self.beat()
+            try:
+                keep_going = self._step(self.beat)
+                consecutive = 0
+                self.beat("Listening…")
+                if keep_going is False:
+                    break
+            except (KeyboardInterrupt, SystemExit):
+                break
+            except BaseException as exc:
+                consecutive += 1
+                self.errors += 1
+                self._log(f"[Ma listening] voice loop error: "
+                          f"{type(exc).__name__}: {exc} — recovering")
+                self._set_status("Listening restarted…")
+                self.beat()
+                self._sleep(min(3.0, 0.3 * (2 ** min(consecutive, 4))))
+
+    def _start_worker_locked(self) -> None:
+        self._generation += 1
+        generation = self._generation
+        self.heartbeat_at = self._clock()
+        self._worker = threading.Thread(
+            target=self._run_worker, args=(generation,),
+            name=f"ma-voice-loop-{generation}", daemon=True)
+        self._worker.start()
+
+    # -- watchdog ---------------------------------------------------------------
+    def check_watchdog(self, now: float | None = None) -> bool:
+        """Restart the worker if it died or its heartbeat is stale.
+        Returns True if a restart happened. Deterministic for tests."""
+        if self._stop.is_set():
+            return False
+        now = self._clock() if now is None else now
+        with self._lock:
+            worker = self._worker
+            stale = now - self.heartbeat_at > self.heartbeat_timeout
+            dead = worker is None or not worker.is_alive()
+            if not (stale or dead):
+                return False
+            if worker is not None and worker.is_alive() and not stale:
+                return False
+            self.restarts += 1
+            reason = "hung" if stale and not dead else "stopped"
+            self._log(f"[Ma listening] voice loop {reason} — restarting "
+                      f"(restart #{self.restarts})")
+            self._set_status("Listening restarted…")
+            self._start_worker_locked()
+            self._set_status("Listening…")
+            return True
+
+    def _watchdog_loop(self) -> None:
+        while not self._stop.wait(self.check_interval):
+            try:
+                self.check_watchdog()
+            except BaseException as exc:  # watchdog itself must survive
+                self._log(f"[Ma listening] watchdog error: {exc}")
+
+    # -- lifecycle ---------------------------------------------------------------
+    def start(self) -> None:
+        self._stop.clear()
+        with self._lock:
+            if self._worker is None or not self._worker.is_alive():
+                self._start_worker_locked()
+        if self._watchdog is None or not self._watchdog.is_alive():
+            self._watchdog = threading.Thread(
+                target=self._watchdog_loop, name="ma-voice-watchdog",
+                daemon=True)
+            self._watchdog.start()
+        self._set_status("Listening…")
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._generation += 1  # old workers exit on return
+        self._set_status("Listening: off")
+
+    @property
+    def running(self) -> bool:
+        return bool(self._worker and self._worker.is_alive()
+                    and not self._stop.is_set())

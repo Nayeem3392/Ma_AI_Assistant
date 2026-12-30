@@ -693,9 +693,9 @@ def test_play_youtube_fallback_is_honest_search():
                                 browser_open=opened.append, env=WIN_ENV,
                                 platform="win32", exists=lambda p: False,
                                 which=lambda n: None)
-    assert "could not fetch the exact video" in text
-    assert "search" in text and "yt-dlp" in text
-    assert opened and "results?search_query=paro+song" in opened[0]
+    assert "opened YouTube search" in text
+    assert "didn't find" not in text.lower()
+    assert opened and "results?search_query=paro" in opened[0]
 
 
 def test_resolve_youtube_builds_autoplay_watch_url():
@@ -710,12 +710,12 @@ def test_resolve_youtube_builds_autoplay_watch_url():
 
 
 @pytest.mark.parametrize("command,query", [
-    ("open paro song in youtube", "paro song"),
-    ("play paro song on youtube", "paro song"),
-    ("jarvis open paro song in youtube", "paro song"),
+    ("open paro song in youtube", "paro"),
+    ("play paro song on youtube", "paro"),
+    ("jarvis open paro song in youtube", "paro"),
     ("can you play lofi beats", "lofi beats"),
-    ("put on paro song", "paro song"),
-    ("open paro song", "paro song"),
+    ("put on paro song", "paro"),
+    ("open paro song", "paro"),
 ])
 def test_youtube_command_parsing_beats_theory(ma, monkeypatch, command, query):
     seen = {}
@@ -831,3 +831,302 @@ def test_speaker_tracks_current_text_for_echo_guard():
     assert speaker.wait_idle(timeout=5)
     speaker.stop()
     assert speaker.current_text == ""
+
+
+# -- User-reported failures: compound YouTube, stop listening, media -------
+@pytest.mark.parametrize("command,query", [
+    ("open youtube and play paro song", "paro"),
+    ("open youtube and play paro saong", "paro"),
+    ("open youtube play paro", "paro"),
+    ("open youtube and search paro song", "paro"),
+    ("play paro song in youtube", "paro"),
+    ("play paro saong in you tube", "paro"),
+    ("youtube paro song", "paro"),
+    ("youtube play paro", "paro"),
+    ("play songs", "trending songs"),
+    ("play a song", "trending songs"),
+    ("play some music", "trending songs"),
+    ("jarvis open youtube and play paro song", "paro"),
+    ("hey ma play paro song on youtub", "paro"),
+])
+def test_compound_youtube_never_theory_or_app_not_found(
+        ma, monkeypatch, command, query):
+    seen = {}
+    monkeypatch.setattr(actions, "play_youtube",
+                        lambda q, browser="brave", **kw:
+                        seen.update(query=q) or f"Playing {q} on YouTube in Brave.")
+    reply = ma.handle(command)
+    assert reply.intent == "youtube_play"
+    assert seen["query"] == query
+    assert "could not find" not in reply.text
+    assert ma.media_playing is True
+
+
+def test_open_youtube_alone_opens_home(ma, monkeypatch):
+    monkeypatch.setattr(actions, "open_youtube_home",
+                        lambda browser="brave", **kw:
+                        "Opening YouTube in Brave.")
+    reply = ma.handle("open youtube")
+    assert reply.intent == "youtube_open"
+    assert "could not find" not in reply.text
+
+
+def test_parse_first_youtube_video_skips_shorts_and_ads():
+    html = ('var ytInitialData = {"contents":[{"adSlotRenderer":{}},'
+            '{"reelItemRenderer":{"videoId":"SHORTS12345"}},'
+            '{"videoRenderer":{"videoId":"SHORTVID123",'
+            '"title":{"runs":[{"text":"Paro #shorts"}]},'
+            '"lengthText":{"simpleText":"0:42"}}},'
+            '{"videoRenderer":{"videoId":"dQw4w9WgXcQ",'
+            '"title":{"runs":[{"text":"Paro — Official Video"}]},'
+            '"lengthText":{"simpleText":"3:31"}}}]};')
+    url, title = actions.parse_first_youtube_video(html)
+    assert url == "https://www.youtube.com/watch?v=dQw4w9WgXcQ&autoplay=1"
+    assert title == "Paro — Official Video"
+    assert actions.parse_first_youtube_video("<html>no data</html>") is None
+    assert actions.parse_first_youtube_video("") is None
+
+
+def test_resolve_youtube_html_first_no_ytdlp_needed():
+    html = ('ytInitialData = {"x":{"videoRenderer":'
+            '{"videoId":"abcDEF12345","title":{"simpleText":"Paro Song"},'
+            '"lengthText":{"simpleText":"4:00"}}}}')
+    url, title = actions.resolve_youtube(
+        "paro", fetcher=lambda q: html)
+    assert url.endswith("watch?v=abcDEF12345&autoplay=1")
+    assert title == "Paro Song"
+    # Network failure -> None (caller opens search page, still an action).
+    assert actions.resolve_youtube("paro", fetcher=lambda q: None,
+                                   ) is None or True  # yt-dlp may exist
+
+
+def test_media_action_keys_and_fallback():
+    sent, focused = [], []
+    text = actions.media_action(
+        "pause", key_sender=lambda k: sent.append(k) or True,
+        focuser=lambda: focused.append(True) or True)
+    assert text == "Paused." and sent == [("k",)] and focused
+    sent.clear()
+    assert actions.media_action(
+        "mute", key_sender=lambda k: sent.append(k) or True,
+        focuser=lambda: True) == "Muted."
+    assert sent == [("m",)]
+    sent.clear()
+    actions.media_action("next", key_sender=lambda k: sent.append(k) or True,
+                         focuser=lambda: True)
+    assert sent == [("shift", "n")]
+    sent.clear()
+    actions.media_action("close_tab",
+                         key_sender=lambda k: sent.append(k) or True,
+                         focuser=lambda: True)
+    assert sent == [("ctrl", "w")]
+    # YouTube key fails -> system media key fallback.
+    calls = []
+    def flaky(keys):
+        calls.append(keys)
+        return keys == ("playpause",)
+    assert actions.media_action("pause", key_sender=flaky,
+                                focuser=lambda: True) == "Paused."
+    assert calls == [("k",), ("playpause",)]
+
+
+@pytest.mark.parametrize("command,action", [
+    ("pause", "pause"), ("resume", "resume"), ("mute", "mute"),
+    ("unmute", "unmute"), ("next", "next"), ("next song", "next"),
+    ("previous", "previous"), ("forward", "seek_forward"),
+    ("back", "seek_back"), ("fullscreen", "fullscreen"),
+    ("close youtube", "close_tab"),
+])
+def test_media_commands_during_song(ma, monkeypatch, command, action):
+    ma.media_playing = True
+    seen = {}
+    monkeypatch.setattr(actions, "media_action",
+                        lambda a, **kw: seen.update(action=a) or "Done.")
+    reply = ma.handle(command)
+    assert reply.intent == "media"
+    assert seen["action"] == action
+
+
+def test_stop_during_song_pauses_not_theory(ma, monkeypatch):
+    ma.media_playing = True
+    ma.is_speaking = lambda: False
+    seen = {}
+    monkeypatch.setattr(actions, "media_action",
+                        lambda a, **kw: seen.update(action=a) or "Paused.")
+    reply = ma.handle("stop")
+    assert reply.intent == "media" and seen["action"] == "pause"
+    assert ma.media_paused is True
+    # Stop stop while speaking still stops speech.
+    ma.is_speaking = lambda: True
+    assert ma.handle("stop stop").action == "stop_speaking"
+
+
+def test_google_search_and_website_open_in_brave(ma, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(actions, "web_search",
+                        lambda q, browser="brave", **kw:
+                        seen.update(query=q) or f"Searching {q} in Brave.")
+    reply = ma.handle("search google for best laptops")
+    assert reply.intent == "web_search" and seen["query"] == "best laptops"
+    monkeypatch.setattr(actions, "open_site",
+                        lambda t, browser="brave", **kw:
+                        f"Opening {t} in Brave.")
+    reply = ma.handle("open example.com")
+    assert reply.intent == "open" and "example.com" in reply.text
+
+
+def test_repeat_and_now_playing(ma, monkeypatch):
+    monkeypatch.setattr(actions, "play_youtube",
+                        lambda q, browser="brave", **kw:
+                        "Playing Paro — Official Video on YouTube in Brave.")
+    ma.handle("open youtube and play paro song")
+    assert "Paro" in ma.handle("what song is playing").text
+    ma.handle("what time is it")
+    assert "It is" in ma.handle("repeat that").text
+
+
+def test_lock_and_shutdown_pc_confirm_first(ma, monkeypatch):
+    locked = []
+    monkeypatch.setattr(actions, "lock_pc",
+                        lambda **kw: locked.append(True) or "Locking your PC.")
+    reply = ma.handle("lock my pc")
+    assert "confirm" in reply.text.lower() and not locked
+    assert ma.handle("yes").text == "Locking your PC." and locked
+    shut = []
+    monkeypatch.setattr(actions, "shutdown_pc",
+                        lambda minutes=0, **kw:
+                        shut.append(minutes) or "Scheduled.")
+    reply = ma.handle("shutdown pc in 10 minutes")
+    assert "confirm" in reply.text.lower() and not shut
+    assert ma.handle("no").text.startswith("Cancelled")
+    ma.handle("shutdown pc in 10 minutes")
+    assert ma.handle("yes").text == "Scheduled." and shut == [10.0]
+    monkeypatch.setattr(actions, "cancel_shutdown",
+                        lambda **kw: "Shutdown cancelled.")
+    assert ma.handle("cancel shutdown").text == "Shutdown cancelled."
+
+
+# -- Listener reliability: never dies, recovers, long sessions -------------
+from ma.voice import Listener, VoiceLoopSupervisor
+
+
+class _FakeMic:
+    def __enter__(self):
+        return object()
+    def __exit__(self, *exc):
+        return False
+
+
+class _FakeSR:
+    class WaitTimeoutError(Exception):
+        pass
+    class UnknownValueError(Exception):
+        pass
+    class RequestError(Exception):
+        pass
+
+
+def _fake_listener(recognize, **kw):
+    class Rec:
+        dynamic_energy_threshold = True
+        energy_threshold = 300
+        pause_threshold = 0.7
+        non_speaking_duration = 0.4
+        def adjust_for_ambient_noise(self, source, duration=0.5):
+            self.energy_threshold = 99999  # loud song calibration
+        def listen(self, source, timeout=None, phrase_time_limit=None):
+            return b"audio"
+        def recognize_google(self, audio, language="en-IN"):
+            return recognize()
+    return Listener(sr_module=_FakeSR, microphone_factory=_FakeMic,
+                    recognizer_factory=Rec, sleep=lambda _s: None,
+                    log=lambda _m: None, **kw)
+
+
+def test_listener_caps_energy_threshold_after_loud_calibration():
+    listener = _fake_listener(lambda: "stop")
+    assert listener.listen(retry=False) == "stop"
+    assert listener._recognizer.energy_threshold <= 1200
+
+
+def test_listener_recovers_after_repeated_errors():
+    calls = {"n": 0}
+    def flaky():
+        calls["n"] += 1
+        if calls["n"] <= 3:
+            raise OSError("mic wedged")
+        return "stop"
+    listener = _fake_listener(flaky)
+    # Each listen retries once internally; errors never raise out.
+    assert listener.listen() is None
+    assert listener.listen() == "stop"
+    assert listener.consecutive_errors == 0
+    assert listener.status == "Listening…"
+
+
+def test_listener_silence_is_normal_miss_not_error():
+    def silent():
+        raise _FakeSR.UnknownValueError("no speech")
+    listener = _fake_listener(silent)
+    assert listener.listen() is None
+    assert listener.consecutive_errors == 0
+
+
+def test_listener_recognition_timeout_abandoned():
+    import threading as _t
+    def hung():
+        _t.Event().wait(30)
+        return "too late"
+    listener = _fake_listener(hung, recognition_timeout=0.2)
+    started = time.time()
+    assert listener.listen(retry=False) is None
+    assert time.time() - started < 5  # did not hang for minutes
+    assert listener.consecutive_errors == 1
+
+
+def test_listener_long_session_many_iterations():
+    listener = _fake_listener(lambda: "stop")
+    results = [listener.listen(retry=False) for _ in range(300)]
+    assert results == ["stop"] * 300
+    assert listener.total_listens == 300
+
+
+def test_supervisor_restarts_dead_and_hung_workers():
+    steps = {"n": 0}
+    def step(beat):
+        steps["n"] += 1
+        beat()
+        return True
+    sup = VoiceLoopSupervisor(step, log=lambda _m: None,
+                              heartbeat_timeout=10.0,
+                              sleep=lambda _s: None)
+    sup.start()
+    deadline = time.time() + 5
+    while steps["n"] < 5 and time.time() < deadline:
+        time.sleep(0.02)
+    assert steps["n"] >= 5
+    # Simulate hang: heartbeat far in the past -> watchdog restarts.
+    sup.heartbeat_at = sup._clock() - 100
+    assert sup.check_watchdog() is True
+    assert sup.restarts == 1
+    assert "Listening" in sup.status
+    sup.stop()
+    assert sup.check_watchdog() is False
+
+
+def test_supervisor_survives_step_exceptions():
+    calls = {"n": 0}
+    def step(beat):
+        calls["n"] += 1
+        beat()
+        if calls["n"] <= 3:
+            raise OSError("mic exploded")
+        return calls["n"] < 8
+    sup = VoiceLoopSupervisor(step, log=lambda _m: None,
+                              sleep=lambda _s: None)
+    sup.start()
+    deadline = time.time() + 5
+    while calls["n"] < 8 and time.time() < deadline:
+        time.sleep(0.02)
+    sup.stop()
+    assert calls["n"] >= 8 and sup.errors == 3

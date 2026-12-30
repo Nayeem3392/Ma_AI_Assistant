@@ -22,7 +22,7 @@ from tkinter import font as tkfont
 
 from .brain import Assistant
 from .presence import PresenceController
-from .voice import Listener, Speaker, is_stop_command
+from .voice import Listener, Speaker, VoiceLoopSupervisor, is_stop_command
 
 BG = "#05070f"
 PANEL = "#0b1020"
@@ -50,7 +50,7 @@ class Hud:
         self._start = time.time()
         self._animating = False
         self._voice_stop = threading.Event()
-        self._voice_thread: threading.Thread | None = None
+        self._voice_supervisor: VoiceLoopSupervisor | None = None
         self._no_mic_warned = False
         self._voice_warned = False
         self._exiting = False
@@ -137,6 +137,9 @@ class Hud:
         self.voice_status = tk.Label(self.hud, text=self.speaker.status,
                                      fg=MUTED, bg=BG, font=("Segoe UI", 8))
         self.voice_status.pack()
+        self.listen_status = tk.Label(self.hud, text="Listening…", fg=MUTED,
+                                      bg=BG, font=("Segoe UI", 8))
+        self.listen_status.pack()
 
         chips = tk.Frame(self.hud, bg=BG)
         chips.pack(fill="x", padx=14, pady=8)
@@ -228,6 +231,8 @@ class Hud:
             self.speaker.say("Voice on.")
         else:
             self.speaker.interrupt()
+            self.listen_status.configure(text="Listening: off (voice toggled off)",
+                                         fg=MUTED)
             self._say("Ma", "Voice off. Click the orb or type to talk to me.")
 
     def _toggle(self) -> None:
@@ -316,6 +321,8 @@ class Hud:
             return
         self._exiting = True
         self._voice_stop.set()
+        if self._voice_supervisor:
+            self._voice_supervisor.stop()
         self.root.after(150, self.root.destroy)
 
     # -- background voice loop (exactly one) -----------------------------------
@@ -324,33 +331,47 @@ class Hud:
 
     def _start_voice_loop(self) -> None:
         if not self._voice_active():
+            self.listen_status.configure(
+                text="Listening: OFF (mic/voice package missing)",
+                fg="#f87171")
             return
-        if self._voice_thread and self._voice_thread.is_alive():
-            return  # never double-listen
+        if self._voice_supervisor is None:
+            self._voice_supervisor = VoiceLoopSupervisor(
+                self._voice_step,
+                status_callback=lambda status: self._events.put(
+                    ("listen_status", status, "")),
+                heartbeat_timeout=25.0)
         self._voice_stop.clear()
-        self._voice_thread = threading.Thread(
-            target=self._voice_loop, name="ma-voice-loop", daemon=True)
-        self._voice_thread.start()
+        self._voice_supervisor.start()  # watchdog restarts it if it hangs
 
-    def _voice_loop(self) -> None:
-        while not self._voice_stop.is_set():
-            if not self.voice_on:
-                time.sleep(0.3)
-                continue
-            if self.speaker.is_speaking:
-                # Mid-paragraph: listen ONLY for "stop" (echo-guarded),
-                # so the user can cut Ma off mid-sentence.
-                heard = self.listener.listen(timeout=3.0, phrase_limit=3.0,
-                                             retry=False)
-                if heard and is_stop_command(
-                        heard, self.speaker.current_text,
-                        time.time() - self.speaker.speaking_started_at):
-                    self._events.put(("stop_speaking", heard, ""))
-                continue
-            heard = self.listener.listen(timeout=5.0, phrase_limit=14.0,
+    def _voice_step(self, beat) -> bool:
+        """One supervised listen cycle. Must heartbeat and never raise
+        fatally — the supervisor catches, logs, backs off and restarts."""
+        beat()
+        if not self.voice_on:
+            self.listen_status_text = "Listening: off (voice toggled off)"
+            time.sleep(0.3)
+            beat()
+            return True
+        if self.speaker.is_speaking:
+            # Mid-paragraph: short listens ONLY for stop/pause/mute so
+            # the user can cut Ma off. Echo-guarded.
+            heard = self.listener.listen(timeout=2.0, phrase_limit=2.5,
                                          retry=False)
-            if heard and not self._voice_stop.is_set():
-                self._events.put(("heard", heard, ""))
+            beat()
+            if heard and is_stop_command(
+                    heard, self.speaker.current_text,
+                    time.time() - self.speaker.speaking_started_at):
+                self._events.put(("stop_speaking", heard, ""))
+            return True
+        # Awake (incl. while a song plays: pause/mute/next/stop) or
+        # asleep (wake phrases only, enforced by PresenceController).
+        heard = self.listener.listen(timeout=4.0, phrase_limit=12.0,
+                                     retry=False)
+        beat()
+        if heard and not self._voice_stop.is_set():
+            self._events.put(("heard", heard, ""))
+        return True
 
     def _mic_pressed(self) -> None:
         if not self.listener.available:
@@ -581,6 +602,11 @@ class Hud:
                         self._set_state("asleep")
                 elif kind == "voice_status":
                     self._voice_status_changed(payload)
+                elif kind == "listen_status":
+                    self.listen_status.configure(
+                        text=payload,
+                        fg="#34d399" if payload.startswith("Listening…")
+                        else "#fbbf24")
                 elif kind == "stop_speaking":
                     self._stop_speaking(payload)
                 elif kind == "heard":
@@ -594,6 +620,8 @@ class Hud:
     def run(self) -> int:
         self.root.mainloop()
         self._voice_stop.set()
+        if self._voice_supervisor:
+            self._voice_supervisor.stop()
         self.assistant.stop_scheduler()
         self.speaker.stop()
         return 0

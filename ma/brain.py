@@ -25,7 +25,8 @@ COMMAND_WORDS = ["weather", "remind", "reminder", "timer", "calculate", "convert
                  "shutdown", "exit", "temperature", "morning", "notes", "show",
                  "list", "next", "previous", "stop", "sleep", "hide", "dismiss",
                  "jarvis", "wake", "brave", "whatsapp", "spotify",
-                 "telegram", "discord", "quiet", "enough"]
+                 "telegram", "discord", "quiet", "enough", "fullscreen",
+                 "louder", "softer", "repeat", "lock"]
 _SYNONYMS = [
     (r"^(?:please )?(?:launch|start|run) ", "open "),
     (r"^(?:please )?put on ", "play "),
@@ -114,9 +115,16 @@ HELP = """Here is what I can do — just ask naturally:
 • Open apps for real: "open whatsapp", "open spotify", "open vs code",
   "open brave", "open file explorer" (plus anything in your Start Menu)
 • Open sites in Brave: "open youtube", "open github.com"
-• Play on YouTube in Brave: "open Paro song in youtube", "play lofi beats"
+• Play on YouTube in Brave: "open youtube and play Paro song",
+  "play Paro song in youtube", "youtube Paro", "play songs" — Ma opens
+  youtube.com, searches, and plays the first song
 • Stop me mid-sentence: just say "stop" while I am talking
-• Media & volume: "pause", "next track", "volume 40", "volume up", "mute"
+• While a song plays: "pause", "resume", "mute", "unmute", "next",
+  "previous", "forward", "back", "fullscreen", "close youtube",
+  "volume up", "louder", "volume 40"
+• Search & sites: "search google for best laptops", "open example.com"
+• PC: "take a screenshot", "lock my pc" (asks first),
+  "shutdown pc in 10 minutes" (asks first), "cancel shutdown"
 • System: "system info", "take a screenshot"
 • Fun: "tell me a joke", "give me a quote"
 • Knowledge: "who is Alan Turing", "what is photosynthesis", "search for best laptops"
@@ -134,6 +142,11 @@ class Assistant:
         self.on_reminder = None  # callable(str) set by UI/CLI
         self.is_speaking = lambda: False  # set by UI/CLI (stop vs media)
         self._pending_confirm: str | None = None
+        self._pending_shutdown_minutes: float = 0
+        self.media_playing = False       # a YouTube song/video is playing
+        self.media_paused = False
+        self.last_youtube_title = ""
+        self.last_reply_text = ""
 
     # -- scheduler -------------------------------------------------------
     def start_scheduler(self) -> None:
@@ -201,6 +214,11 @@ class Assistant:
                     self.memory.clear_all()
                     reply = Reply("Done. Memory, notes, tasks and reminders cleared.",
                                   "confirm")
+                elif pending == "lock_pc":
+                    reply = Reply(actions.lock_pc(), "lock_pc")
+                elif pending == "shutdown_pc":
+                    reply = Reply(actions.shutdown_pc(
+                        self._pending_shutdown_minutes), "shutdown_pc")
                 else:
                     reply = Reply("Done.", "confirm")
             else:
@@ -209,6 +227,8 @@ class Assistant:
             return reply
         text = correct_command(text)
         reply = self._route(text.lower().strip(" .!"), text)
+        if reply.intent != "repeat":
+            self.last_reply_text = reply.text
         self.memory.log("assistant", reply.text)
         return reply
 
@@ -366,91 +386,163 @@ class Assistant:
 
     # -- real actions: play / open / stop (never theory) -------------------
     def _actions(self, t: str, original: str) -> Reply | None:
-        """Action commands, checked before knowledge/Gemini so 'open Paro
-        song in youtube' plays the song instead of explaining Paro."""
+        """Action commands, checked before knowledge/Gemini so 'open
+        youtube and play paro song' plays the song instead of explaining
+        Paro or claiming YouTube is not an installed app."""
         browser = getattr(self.settings, "browser", "brave")
-        # Strip polite wrappers: "can you open...", "please play..."
+        text = actions.normalize_command_text(original)
         text = re.sub(r"^(?:please\s+|can you\s+|could you\s+|will you\s+|"
-                      r"i want to\s+|i wanna\s+)", "", original.strip(),
+                      r"i want to\s+|i wanna\s+)", "", text,
                       flags=re.IGNORECASE)
         low = text.lower().strip(" .!")
 
-        # Stop talking (mid-paragraph barge-in). Bare "stop" while I am
-        # speaking stops my voice; otherwise it is a media stop.
+        # --- Stop: context aware -------------------------------------------
+        # Speaking -> stop talking. Song playing -> pause the song.
         if low in ("stop talking", "stop speaking", "quiet", "be quiet",
-                   "enough", "shut up", "stop it", "please stop"):
+                   "enough", "shut up", "stop it", "please stop",
+                   "stop stop", "stop stop stop"):
             return Reply("Stopped.", "stop", action="stop_speaking")
         if low == "stop":
             if self.is_speaking():
                 return Reply("Stopped.", "stop", action="stop_speaking")
-            return Reply(skills.media_control("stop"), "media")
+            if self.media_playing and not self.media_paused:
+                self.media_paused = True
+                return Reply(actions.media_action("pause"), "media")
+            return Reply(actions.media_action("pause"), "media")
 
-        # Media transport (exact phrases only).
-        if low in ("pause", "resume", "next", "next track", "next song",
-                   "previous", "previous track", "prev", "stop music",
-                   "stop video", "pause music", "pause video"):
-            action = {"next track": "next", "next song": "next",
-                      "previous track": "previous", "stop music": "stop",
-                      "stop video": "stop", "pause music": "pause",
-                      "pause video": "pause"}.get(low, low)
-            return Reply(skills.media_control(action), "media")
+        # --- Media transport while a song/video plays ----------------------
+        media_map = {
+            "pause": "pause", "pause music": "pause", "pause video": "pause",
+            "pause song": "pause", "pause the song": "pause",
+            "stop music": "pause", "stop video": "pause",
+            "stop song": "pause", "stop the song": "pause",
+            "resume": "resume", "resume music": "resume",
+            "resume song": "resume", "play it": "resume",
+            "next": "next", "next track": "next", "next song": "next",
+            "next video": "next", "skip": "next", "skip song": "next",
+            "previous": "previous", "previous track": "previous",
+            "previous song": "previous", "prev": "previous",
+            "mute": "mute", "mute song": "mute", "mute video": "mute",
+            "unmute": "unmute", "unmute song": "unmute",
+            "fullscreen": "fullscreen", "full screen": "fullscreen",
+            "forward": "seek_forward", "seek forward": "seek_forward",
+            "skip forward": "seek_forward", "fast forward": "seek_forward",
+            "back": "seek_back", "seek back": "seek_back",
+            "go back": "seek_back", "rewind": "seek_back",
+        }
+        if low in media_map:
+            action = media_map[low]
+            if action == "pause":
+                self.media_paused = True
+            elif action in ("resume", "next", "previous"):
+                self.media_paused = False
+                self.media_playing = True
+            return Reply(actions.media_action(action), "media")
+        if low in ("close youtube", "close tab", "close the tab",
+                   "close video", "close song"):
+            self.media_playing = False
+            self.media_paused = False
+            return Reply(actions.media_action("close_tab"), "media")
         if low == "play":
-            return Reply(skills.media_control("play"), "media")
+            self.media_paused = False
+            return Reply(actions.media_action("resume"), "media")
 
-        # YouTube play: "open/play/watch <song> in/on youtube",
-        # "play <song>", "open <song> song", "youtube play <song>".
-        query = None
-        m = re.match(r"(?:open|play|watch|listen to)\s+(.+?)\s+"
-                     r"(?:in|on)\s+youtube(?:\s+in\s+brave(?:\s+browser)?)?$",
+        # --- Volume (louder/softer included) -------------------------------
+        if low in ("volume up", "increase volume", "louder", "sound up"):
+            return Reply(skills.set_volume(delta=10), "volume")
+        if low in ("volume down", "decrease volume", "softer", "quieter",
+                   "sound down"):
+            return Reply(skills.set_volume(delta=-10), "volume")
+        m = re.match(r"(?:set )?volume(?: to)? (\d{1,3})$", low)
+        if m:
+            return Reply(skills.set_volume(level=int(m.group(1))), "volume")
+
+        # --- YouTube: every variant, before app lookup / theory ------------
+        yt = actions.parse_youtube_command(text)
+        if yt is not None:
+            kind, query = yt
+            if kind == "open":
+                return Reply(actions.open_youtube_home(browser=browser),
+                             "youtube_open")
+            if kind == "search":
+                return Reply(actions.youtube_search(query, browser=browser),
+                             "youtube_search")
+            reply_text = actions.play_youtube(query, browser=browser)
+            self.media_playing = True
+            self.media_paused = False
+            m_title = re.match(r"Playing (.+) on YouTube", reply_text)
+            self.last_youtube_title = m_title.group(1) if m_title else query
+            return Reply(reply_text, "youtube_play")
+
+        # --- Google / web search opens Brave search (real action) ----------
+        m = re.match(r"(?:search google(?: for)?|google(?: search)?(?: for)?|"
+                     r"search the web(?: for)?|web search(?: for)?)\s+(.+)$",
                      text, re.IGNORECASE)
         if m:
-            query = m.group(1)
-        if query is None:
-            m = re.match(r"(?:youtube\s+)?(?:play|watch|listen to)\s+(.+)$",
-                         text, re.IGNORECASE)
-            if m:
-                query = re.sub(r"\s+(?:in|on)\s+youtube$", "", m.group(1),
-                               flags=re.IGNORECASE)
-        if query is None:
-            m = re.match(r"open\s+(.+\s(?:song|video|music))$", text,
-                         re.IGNORECASE)
-            if m and actions.match_app(m.group(1)) is None:
-                query = m.group(1)
-        if query is not None:
-            query = re.sub(r"\s+please$", "", query.strip(), flags=re.IGNORECASE)
-            return Reply(actions.play_youtube(query, browser=browser),
-                         "youtube_play")
-        m = re.match(r"search youtube(?: for)? (.+)$", text, re.IGNORECASE)
-        if m:
-            return Reply(actions.youtube_search(m.group(1).strip(),
-                                                browser=browser), "youtube")
+            return Reply(actions.web_search(m.group(1).strip(),
+                                            browser=browser), "web_search")
+        m = re.match(r"search\s+(?:for\s+)?(.+)$", text, re.IGNORECASE)
+        if m and not re.match(r"(who|what|where|when|why|how)\b",
+                              m.group(1).lower()):
+            return Reply(actions.web_search(m.group(1).strip(),
+                                            browser=browser), "web_search")
 
-        # Open an app or a site, for real.
+        # --- Repeat / now playing -------------------------------------------
+        if low in ("repeat", "repeat that", "say that again", "say again",
+                   "what did you say"):
+            return Reply(self.last_reply_text or
+                         "I have not said anything yet.", "repeat")
+        if low in ("what song is playing", "what is playing",
+                   "which song is this", "what video is playing",
+                   "now playing"):
+            if self.last_youtube_title:
+                return Reply(f"Playing: {self.last_youtube_title}.",
+                             "now_playing")
+            return Reply("I do not know what is playing right now — "
+                         "ask me to play a song and I will track it.",
+                         "now_playing")
+
+        # --- PC actions (destructive ones confirm first) --------------------
+        if low in ("lock my pc", "lock pc", "lock computer",
+                   "lock my computer", "lock the pc"):
+            self._pending_confirm = "lock_pc"
+            return Reply("Lock your PC now? Say yes to confirm, or "
+                         "anything else to cancel.", "confirm")
+        if low in ("cancel shutdown", "stop shutdown", "abort shutdown"):
+            return Reply(actions.cancel_shutdown(), "shutdown_pc")
+        m = re.match(r"(?:shutdown|shut down) (?:my )?(?:pc|computer|laptop)"
+                     r"(?: in (\d+(?:\.\d+)?)\s*(minutes?|mins?|hours?|hrs?))?$",
+                     low)
+        if m:
+            minutes = float(m.group(1) or 0)
+            if m.group(2) and m.group(2).startswith("h"):
+                minutes *= 60
+            self._pending_confirm = "shutdown_pc"
+            self._pending_shutdown_minutes = minutes
+            when = f"in {minutes:g} minutes" if minutes else "now"
+            return Reply(f"Shut down your PC {when}? Say yes to confirm, "
+                         "or anything else to cancel.", "confirm")
+
+        # --- Open an app or a site, for real --------------------------------
         m = re.match(r"open\s+(.+)$", text, re.IGNORECASE)
         if m:
             target = re.sub(r"\s+please$", "", m.group(1).strip(),
                             flags=re.IGNORECASE)
+            target = re.sub(r"\s+in\s+brave(?:\s+browser)?$", "", target,
+                            flags=re.IGNORECASE)
             low_target = target.lower()
-            # "open whatsapp/spotify" means the app, not the website;
-            # "open whatsapp web" means the site.
+            if low_target in ("youtube", "you tube"):
+                return Reply(actions.open_youtube_home(browser=browser),
+                             "youtube_open")
             if not low_target.endswith(" web") and \
                     actions.match_app(target) is not None:
                 return Reply(actions.open_app(target), "open")
             if low_target in actions.SITES or actions.valid_url(target):
-                return Reply(actions.open_site(target, browser=browser), "open")
+                return Reply(actions.open_site(target, browser=browser),
+                             "open")
+            # A bare word that is not an app/site: try Start Menu/app
+            # lookup, but never claim a known site is a missing app.
             return Reply(actions.open_app(target), "open")
-
-        # Web search in Brave (answer inline only for plain questions).
-        m = re.match(r"(?:search(?: the web)?(?: for)?|google)\s+(.+)$",
-                     text, re.IGNORECASE)
-        if m:
-            query = m.group(1).strip()
-            if self.settings.allow_network:
-                answer = knowledge.duckduckgo_answer(query) or \
-                    knowledge.wikipedia_answer(query)
-                if answer:
-                    return Reply(answer, "search")
-            return Reply(actions.web_search(query, browser=browser), "search")
         return None
 
     def _reminder(self, t: str, original: str) -> Reply:

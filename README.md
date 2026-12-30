@@ -23,23 +23,37 @@ Text mode always works, even with no mic, no speakers and no internet.
   breathes when idle, ripples while listening, spins while thinking and
   pulses while speaking. Chat transcript, quick-action chips, drag by the
   header, always-on-top toggle.
-- **Real actions, not theory** — say **"open Paro song in youtube"** or
-  **"play lofi beats"** and Ma finds the actual first video (yt-dlp) and
-  plays it with autoplay in your **Brave** browser (`MA_BROWSER=brave`
-  in `.env`; `chrome` / `edge` / `default` also work, and if Brave is not
-  found Ma says so and uses the default browser). **"Open WhatsApp"**,
+- **Real actions, not theory** — say **"open youtube and play Paro
+  song"**, **"play Paro song in youtube"**, **"youtube Paro"** or
+  **"play songs"** and Ma opens youtube.com, searches, and plays the
+  first song with autoplay in your **Brave** browser. The first video is
+  resolved from YouTube's public search page, so **no yt-dlp install is
+  required** (yt-dlp is only an optional backup). Compound commands and
+  mishearings ("paro saong", "you tube") are understood, and YouTube is
+  never treated as a missing app. **"Open youtube"** alone opens
+  youtube.com in Brave. While a song plays: **"pause"**, **"resume"**,
+  **"mute"**, **"unmute"**, **"next"**, **"previous"**, **"forward"**,
+  **"back"**, **"fullscreen"**, **"close youtube"**, **"louder"** /
+  **"softer"** / **"volume 40"** all work. **"Search google for …"** and
+  **"open example.com"** open in Brave. **"Open WhatsApp"**,
   **"open Spotify"**, **"open VS Code"**, **"open Brave"** really launch
   the app — known install paths, Windows protocol apps and your Start
   Menu shortcuts are all searched, with fuzzy names ("watsapp" works).
   Sites open in Brave too: **"open github"**.
-- **Stop mid-sentence** — while Ma is reading a long paragraph, just say
-  **"stop"** (or "stop talking", "quiet", "enough") and she stops
-  immediately, then listens for your next command. Typing `stop`,
-  pressing **Esc**, or pressing the mic button also stops her. Honest
-  limitation: on speakers the mic hears Ma's own voice, so an echo guard
-  ignores transcripts matching what she is saying — if she is literally
-  saying the word "stop" in a paragraph, say **"Ma, stop"**. Headphones
-  make stop detection near-perfect.
+- **Stop mid-sentence, listening that does not die** — while Ma is
+  reading a long paragraph, just say **"stop"** (or "stop stop",
+  "stop talking", "quiet", "enough") and she stops immediately, then
+  listens for your next command. **"Stop" during a song pauses it.**
+  The microphone is reopened for every listen, recognition has a hard
+  timeout, errors rebuild the recogniser with backoff, room calibration
+  is capped so music cannot deafen Ma, and a **watchdog restarts the
+  voice loop automatically** if it ever hangs — the HUD shows
+  `Listening…` / `Listening restarted…` so you can see it working.
+  Typing `stop`, pressing **Esc**, or pressing the mic button also stops
+  her. Honest limitation: on speakers the mic hears Ma's own voice, so
+  an echo guard ignores transcripts matching what she is saying — if she
+  is literally saying the word "stop" in a paragraph, say **"Ma, stop"**.
+  Headphones make stop detection near-perfect.
 - **Voice** — a background listening loop runs continuously (one thread,
   never freezes the UI; while Ma speaks it listens only for "stop").
   Say **"hey ma"** or **"jarvis tell a joke"**; while awake every command
@@ -53,8 +67,15 @@ Text mode always works, even with no mic, no speakers and no internet.
   saved in SQLite and survive restarts. Destructive actions ask first.
 - **Skills** — time/date, weather (no API key), safe calculator, unit
   conversion, real app/site opening and YouTube playback in Brave
-  (argv-only launching, no shell injection), media keys, volume
-  (Windows), screenshot, system info, jokes and quotes.
+  (argv-only launching, no shell injection), media/volume control,
+  screenshot, system info, jokes, quotes, "repeat that",
+  "what song is playing", and confirmed PC actions: "lock my pc",
+  "shutdown pc in 10 minutes", "cancel shutdown" (Ma always asks first).
+- **Light on your laptop** — tuned for ASUS VivoBook X1605VA
+  (i7-13620H, 16 GB RAM, Intel UHD, no GPU): CPU-only, no CUDA, no
+  PyTorch, nothing heavy to download. One install:
+  `pip install -r requirements-windows.txt` on Python 3.11. Optional
+  packages missing? Ma falls back gracefully and says what is missing.
 - **Brain** — fast local intents first. Add a free `GEMINI_API_KEY` for
   full AI chat; without it, knowledge questions fall back to
   DuckDuckGo/Wikipedia, and offline it says so honestly.
@@ -134,9 +155,11 @@ Copy `.env.example` to `.env`. Everything is optional:
 `help` · `weather in Hyderabad` · `calculate 15 percent of 2400` ·
 `convert 5 km to miles` · `remember that my exam is on Monday` ·
 `add todo finish assignment` · `remind me in 10 minutes to drink water` ·
-`remind me at 5 pm to call mom` · `open Paro song in youtube` · `play lofi beats` · `open whatsapp` ·
-`open spotify` · `open github` · `stop` (while Ma is talking) ·
-`volume 40` · `system info` · `tell me a joke` · `who is Alan Turing`
+`remind me at 5 pm to call mom` · `open youtube and play Paro song` · `play songs` · `pause` · `mute` ·
+`next` · `close youtube` · `open whatsapp` · `open spotify` ·
+`search google for best laptops` · `stop` (while Ma is talking) ·
+`louder` · `volume 40` · `lock my pc` · `system info` ·
+`tell me a joke` · `who is Alan Turing`
 
 ## Project layout
 

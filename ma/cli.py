@@ -8,8 +8,8 @@ import time
 from .brain import Assistant
 from .presence import PresenceController
 from .config import Settings
-from .voice import (Listener, Speaker, doctor_lines, is_stop_command,
-                    run_voice_test)
+from .voice import (Listener, Speaker, VoiceLoopSupervisor, doctor_lines,
+                    is_stop_command, run_voice_test)
 
 BANNER = """
 ╔══════════════════════════════════════╗
@@ -55,44 +55,46 @@ def run_voice(assistant: Assistant, speaker: Speaker) -> int:
     print(BANNER)
     print('Asleep. Say "Ma" or "Jarvis" to wake me, then your command.')
     print('Say "sleep" to hide me, "shutdown assistant" to close. Ctrl+C stops.')
+    print("Listening… (watchdog restarts listening automatically if it hangs)")
     assistant.on_reminder = lambda msg: (print(f"\n⏰ {msg}"), speaker.say(msg))
     assistant.start_scheduler()
     presence = PresenceController(awake=False)
-    while True:
-        try:
-            if speaker.is_speaking:
-                # Listen ONLY for "stop" so Ma can be cut off mid-paragraph.
-                heard = listener.listen(timeout=3.0, phrase_limit=3.0,
-                                        retry=False)
-                if heard and is_stop_command(
-                        heard, speaker.current_text,
-                        time.time() - speaker.speaking_started_at):
-                    speaker.interrupt()
-                    print("\nHeard: stop\nMa: Stopped.")
-                continue
-            heard = listener.listen(timeout=5.0, retry=False)
-        except KeyboardInterrupt:
-            print("\nGoodbye.")
-            return 0
+    done = {"exit": False}
+
+    def step(beat) -> bool:
+        beat()
+        if speaker.is_speaking:
+            heard = listener.listen(timeout=2.0, phrase_limit=2.5,
+                                    retry=False)
+            beat()
+            if heard and is_stop_command(
+                    heard, speaker.current_text,
+                    time.time() - speaker.speaking_started_at):
+                speaker.interrupt()
+                print("\nHeard: stop\nMa: Stopped.")
+            return True
+        heard = listener.listen(timeout=4.0, phrase_limit=12.0, retry=False)
+        beat()
         if not heard:
-            continue
+            return True
         decision = presence.feed(heard, source="voice")
         if decision.action == "ignore":
-            continue  # asleep: only wake phrases act
+            return True
         print(f"\nHeard: {heard}")
         if decision.action == "exit":
             print("Ma: Shutting down. Goodbye.")
             speaker.say("Shutting down. Goodbye.")
             speaker.wait_idle(timeout=15)
-            return 0
+            done["exit"] = True
+            return False
         if decision.action == "hide":
             print("Ma: Going to sleep. Call Ma or Jarvis when you need me.")
             speaker.say("Going to sleep.")
-            continue
+            return True
         if decision.action == "summon" and not decision.command:
             print("Ma: Yes? I am listening.")
             speaker.say("Yes? I am listening.")
-            continue
+            return True
         command = decision.command or heard
         reply = assistant.handle(command)
         print(f"Ma: {reply.text}")
@@ -104,7 +106,22 @@ def run_voice(assistant: Assistant, speaker: Speaker) -> int:
             presence.sleep()
         if reply.exit:
             speaker.wait_idle(timeout=15)
-            return 0
+            done["exit"] = True
+            return False
+        return True
+
+    supervisor = VoiceLoopSupervisor(
+        step, status_callback=lambda status: print(f"[{status}]"),
+        heartbeat_timeout=25.0)
+    supervisor.start()
+    try:
+        while not done["exit"]:
+            time.sleep(0.25)
+    except KeyboardInterrupt:
+        print("\nGoodbye.")
+    finally:
+        supervisor.stop()
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:

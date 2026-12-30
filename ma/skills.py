@@ -10,8 +10,8 @@ from pathlib import Path
 
 # Real actions live in ma/actions.py (Brave playback, real app launching);
 # re-exported here so existing imports keep working.
-from .actions import (SITES, open_app, open_site, play_youtube, valid_url,
-                      web_search, youtube_search)  # noqa: F401
+from .actions import (SITES, media_action, open_app, open_site,  # noqa: F401
+                      play_youtube, valid_url, web_search, youtube_search)
 
 
 JOKES = [
@@ -53,27 +53,9 @@ def system_info() -> str:
     return "\n".join(lines)
 
 
-def _media_key(key: str) -> bool:
-    try:
-        import pyautogui  # optional, Windows-friendly
-        pyautogui.press(key)
-        return True
-    except Exception:
-        return False
-
-
 def media_control(action: str) -> str:
-    keys = {"play": "playpause", "pause": "playpause", "resume": "playpause",
-            "next": "nexttrack", "previous": "prevtrack", "prev": "prevtrack",
-            "stop": "stop"}
-    key = keys.get(action)
-    if not key:
-        return "I can play, pause, or skip to the next or previous track."
-    if _media_key(key):
-        return {"playpause": "Play/pause sent.", "nexttrack": "Next track.",
-                "prevtrack": "Previous track.", "stop": "Stopped."}[key]
-    return ("Media keys need the optional pyautogui package "
-            "(pip install -r requirements-voice.txt).")
+    """Pause/resume/next/mute/seek/fullscreen — YouTube keys + media keys."""
+    return media_action(action)
 
 
 def set_volume(level: int | None = None, delta: int | None = None,
@@ -90,6 +72,9 @@ def set_volume(level: int | None = None, delta: int | None = None,
         if mute:
             volume.SetMute(1, None)
             return "Muted."
+        if level is None and delta is None:
+            volume.SetMute(0, None)
+            return "Unmuted."
         current = round(volume.GetMasterVolumeLevelScalar() * 100)
         target = level if level is not None else current + (delta or 0)
         target = max(0, min(100, target))

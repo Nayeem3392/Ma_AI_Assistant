@@ -1,6 +1,7 @@
-# Windows extras: SAPI voice + COM (pywin32), precise volume (pycaw).
+# Windows voice + actions. CPU-only, light: tuned for Intel i7-13620H /
+# 16 GB RAM / Intel UHD (no GPU, no CUDA, no PyTorch). Python 3.11 clean.
 -r requirements-voice.txt
 pywin32>=306
 pycaw>=20240210
 comtypes>=1.4
-yt-dlp>=2024.8
+pygetwindow>=0.0.9

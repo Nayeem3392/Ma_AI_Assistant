@@ -10,6 +10,7 @@ search page or the default browser.
 from __future__ import annotations
 
 import difflib
+import json
 import ntpath
 import os
 import re
@@ -17,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import urllib.parse
+import urllib.request
 import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
@@ -167,8 +169,193 @@ def web_search(query: str, browser: str | None = "brave", **kw) -> str:
 
 
 # --------------------------------------------------------------------------
-# YouTube: resolve the actual first video, then play it (autoplay).
+# YouTube: parse every natural variant, resolve the actual first video
+# from the public search page (no yt-dlp install required), play in Brave.
 # --------------------------------------------------------------------------
+
+_YOUTUBE_WORD = r"(?:youtube|you\s*tube|youtub|you\s*toob|utube)"
+_FILLER_TAIL = re.compile(
+    r"(?:\s+(?:please|song|songs|saong|saongs|video|videos|music|track|"
+    r"official\s+video|full\s+song))+$", re.IGNORECASE)
+
+
+def normalize_command_text(text: str) -> str:
+    """Normalise common speech-recognition slips without mangling names."""
+    text = " ".join((text or "").strip().strip(" .!?,").split())
+    text = re.sub(r"\byou\s*tube\b|\byoutub\b|\byou\s*toob\b|\butube\b",
+                  "youtube", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bsaongs?\b|\bsongg\b|\bsogn\b", "song", text,
+                  flags=re.IGNORECASE)
+    text = re.sub(r"\bplaye\b|\bpaly\b", "play", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bopn\b|\bopem\b", "open", text, flags=re.IGNORECASE)
+    return text
+
+
+def clean_song_query(query: str) -> str:
+    """Strip command filler: 'paro song please' -> 'paro'."""
+    query = normalize_command_text(query)
+    query = re.sub(r"^(?:the|a|an)\s+", "", query, flags=re.IGNORECASE)
+    query = re.sub(r"\s+(?:in|on)\s+(?:youtube|brave(?:\s+browser)?)$", "",
+                   query, flags=re.IGNORECASE)
+    previous = None
+    while previous != query:
+        previous = query
+        query = _FILLER_TAIL.sub("", query).strip(" .!?,")
+    if query.lower() in ("", "song", "songs", "music", "a song", "some",
+                         "any", "some music", "any song", "any songs"):
+        return "trending songs"
+    return query
+
+
+def parse_youtube_command(text: str) -> tuple[str, str] | None:
+    """Parse YouTube commands. Returns (kind, query) or None.
+
+    kind: "play" (first video), "search" (results page), "open" (home).
+    Handles compound commands first — "open youtube and play paro song"
+    must NEVER fall through to app lookup ("didn't find youtube") or to
+    a theory/knowledge answer.
+    """
+    text = normalize_command_text(text)
+    text = re.sub(r"^(?:please\s+|can you\s+|could you\s+|will you\s+|"
+                  r"i want to\s+|i wanna\s+)", "", text, flags=re.IGNORECASE)
+    low = text.lower()
+    if re.fullmatch(r"(?:open|go to|launch|start)\s+youtube"
+                    r"(?:\s+in\s+brave(?:\s+browser)?)?", low):
+        return "open", ""
+    if low == "youtube":
+        return "open", ""
+    patterns = [
+        # open youtube and play/search X ; open youtube play X
+        (r"(?:open|go to)\s+youtube\s+(?:and\s+)?"
+         r"(?:play|watch|listen to|search(?:\s+for)?)\s+(.+)$", "play"),
+        (r"(?:open|go to)\s+youtube\s+(?:and\s+)?(.+)$", "play"),
+        # search X on youtube / search youtube for X
+        (r"search\s+youtube\s+(?:for\s+)?(.+)$", "search"),
+        (r"search\s+(?:for\s+)?(.+?)\s+(?:in|on)\s+youtube$", "search"),
+        # youtube play X / youtube X
+        (r"youtube\s+(?:play|watch|listen to|search(?:\s+for)?)\s+(.+)$", "play"),
+        (r"youtube\s+(.+)$", "play"),
+        # open/play/watch/listen X in/on youtube
+        (r"(?:open|play|watch|listen to|put on)\s+(.+?)\s+"
+         r"(?:in|on)\s+youtube(?:\s+in\s+brave(?:\s+browser)?)?$", "play"),
+        # play X / put on X / listen to X (music intent)
+        (r"(?:play|put on|listen to)\s+(.+)$", "play"),
+        # open X song/video/music
+        (r"open\s+(.+\s(?:song|video|music))$", "play"),
+    ]
+    for pattern, kind in patterns:
+        match = re.match(pattern, text, re.IGNORECASE)
+        if not match:
+            continue
+        query = clean_song_query(match.group(1))
+        # "open youtube and play" with nothing after it: just open YouTube.
+        if query.lower() in ("play", "watch", "search", "listen"):
+            return "open", ""
+        return kind, query
+    if re.fullmatch(r"(?:play|put on)\s+(?:songs?|music|a song|some music)",
+                    low):
+        return "play", "trending songs"
+    return None
+
+
+def _title_text(title_obj) -> str:
+    if isinstance(title_obj, dict):
+        runs = title_obj.get("runs") or []
+        if runs:
+            return "".join(str(r.get("text", "")) for r in runs).strip()
+        return str(title_obj.get("simpleText") or "").strip()
+    return str(title_obj or "").strip()
+
+
+def _length_seconds(renderer: dict) -> int | None:
+    text = _title_text(renderer.get("lengthText"))
+    parts = text.split(":")
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return None
+    if len(nums) == 2:
+        return nums[0] * 60 + nums[1]
+    if len(nums) == 3:
+        return nums[0] * 3600 + nums[1] * 60 + nums[2]
+    return None
+
+
+def parse_first_youtube_video(html: str) -> tuple[str, str] | None:
+    """First real video from a YouTube search-results page.
+
+    Parses ytInitialData JSON and walks videoRenderer entries in order.
+    Ad slots and Shorts shelves use different renderers, so they are
+    naturally skipped; very short videos are deprioritised when a normal
+    video exists further down. Returns (watch_url_autoplay, title).
+    """
+    if not html:
+        return None
+    candidates: list[tuple[int, str, str]] = []  # (priority, id, title)
+    marker = "ytInitialData"
+    idx = html.find(marker)
+    data = None
+    if idx >= 0:
+        brace = html.find("{", idx)
+        if brace >= 0:
+            try:
+                data, _ = json.JSONDecoder().raw_decode(html[brace:])
+            except (ValueError, RecursionError):
+                data = None
+    if data is not None:
+        stack = [data]
+        seen = 0
+        while stack and seen < 200000:
+            node = stack.pop()
+            seen += 1
+            if isinstance(node, dict):
+                renderer = node.get("videoRenderer")
+                if isinstance(renderer, dict):
+                    video_id = str(renderer.get("videoId") or "")
+                    title = _title_text(renderer.get("title"))
+                    if re.fullmatch(r"[A-Za-z0-9_-]{6,20}", video_id):
+                        length = _length_seconds(renderer)
+                        is_short = "#shorts" in title.lower() or (
+                            length is not None and length <= 60)
+                        candidates.append((1 if is_short else 0,
+                                           video_id, title))
+                # Preserve document order: push children reversed.
+                stack.extend(reversed(list(node.values())))
+            elif isinstance(node, list):
+                stack.extend(reversed(node))
+    if not candidates:
+        # Fallback: raw videoId scan (still skips obvious shorts paths).
+        for video_id in re.findall(r'"videoId":"([A-Za-z0-9_-]{6,20})"', html):
+            candidates.append((0, video_id, ""))
+            break
+    if not candidates:
+        return None
+    candidates.sort(key=lambda c: c[0])  # stable: keeps page order
+    _prio, video_id, title = candidates[0]
+    return (f"https://www.youtube.com/watch?v={video_id}&autoplay=1",
+            (title or "YouTube video")[:90])
+
+
+def fetch_youtube_search_html(query: str, timeout: float = 8.0,
+                              opener=None) -> str | None:
+    """Fetch the public YouTube search page with a browser user-agent."""
+    url = ("https://www.youtube.com/results?search_query="
+           + urllib.parse.quote_plus(query) + "&hl=en&gl=IN")
+    request = urllib.request.Request(url, headers={
+        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                       "AppleWebKit/537.36 (KHTML, like Gecko) "
+                       "Chrome/124.0 Safari/537.36"),
+        "Accept-Language": "en-IN,en;q=0.9",
+        "Cookie": "CONSENT=YES+cb; SOCS=CAI",
+    })
+    try:
+        open_fn = opener or urllib.request.urlopen
+        with open_fn(request, timeout=timeout) as response:
+            raw = response.read(2_500_000)
+        return raw.decode("utf-8", "replace")
+    except Exception:
+        return None
+
 
 def _ytdlp_extract(query: str) -> dict | None:
     """First YouTube result via yt-dlp (lazy import). None on any failure."""
@@ -188,28 +375,41 @@ def _ytdlp_extract(query: str) -> dict | None:
     return entries[0] if entries else None
 
 
-def resolve_youtube(query: str, extractor=None) -> tuple[str, str] | None:
-    """(watch_url_with_autoplay, title) for the first result, or None."""
-    entry = (extractor or _ytdlp_extract)(query)
-    if not entry:
-        return None
-    video_id = entry.get("id")
-    url = entry.get("webpage_url") or entry.get("url") or ""
-    if video_id and re.fullmatch(r"[A-Za-z0-9_-]{6,20}", str(video_id)):
-        url = f"https://www.youtube.com/watch?v={video_id}"
-    if not url.startswith("https://www.youtube.com/watch"):
-        return None
-    separator = "&" if "?" in url else "?"
-    title = (entry.get("title") or query).strip()
-    return f"{url}{separator}autoplay=1", title[:90]
+def resolve_youtube(query: str, extractor=None, fetcher=None,
+                    html_parser=None) -> tuple[str, str] | None:
+    """(watch_url_with_autoplay, title) for the first result, or None.
+
+    Default order: public search-page parse (no installs needed), then
+    yt-dlp if present. An explicitly injected extractor (tests) wins.
+    """
+    if extractor is not None:
+        entry = extractor(query)
+        if not entry:
+            return None
+        video_id = entry.get("id")
+        url = entry.get("webpage_url") or entry.get("url") or ""
+        if video_id and re.fullmatch(r"[A-Za-z0-9_-]{6,20}", str(video_id)):
+            url = f"https://www.youtube.com/watch?v={video_id}"
+        if not url.startswith("https://www.youtube.com/watch"):
+            return None
+        separator = "&" if "?" in url else "?"
+        title = (entry.get("title") or query).strip()
+        return f"{url}{separator}autoplay=1", title[:90]
+    html = (fetcher or fetch_youtube_search_html)(query)
+    if html:
+        resolved = (html_parser or parse_first_youtube_video)(html)
+        if resolved:
+            return resolved
+    entry = _ytdlp_extract(query)
+    if entry:
+        return resolve_youtube(query, extractor=lambda _q: entry)
+    return None
 
 
 def play_youtube(query: str, browser: str | None = "brave", resolver=None,
                  **kw) -> str:
     """Play the first matching video in Brave; honest search fallback."""
-    query = " ".join((query or "").split()).strip(" .!")
-    if not query:
-        return "Tell me what to play — like: play Paro song."
+    query = clean_song_query(query)
     resolved = (resolver or resolve_youtube)(query)
     if resolved:
         url, title = resolved
@@ -222,20 +422,154 @@ def play_youtube(query: str, browser: str | None = "brave", resolver=None,
     result = open_url(url, browser=browser, **kw)
     if not result.ok:
         return result.text
-    return (f"I could not fetch the exact video, so I opened YouTube "
-            f"search for {query} in {result.browser}. "
-            "Tap the first result to play it. "
-            "(Install yt-dlp for direct playback: "
-            "pip install -r requirements-windows.txt)")
+    return (f"I opened YouTube search for {query} in {result.browser}. "
+            "The first result is at the top — say pause, mute or next "
+            "while it plays.")
 
 
 def youtube_search(query: str, browser: str | None = "brave", **kw) -> str:
     url = ("https://www.youtube.com/results?search_query="
-           + urllib.parse.quote_plus(query))
+           + urllib.parse.quote_plus(clean_song_query(query)))
     result = open_url(url, browser=browser, **kw)
     if not result.ok:
         return result.text
-    return f"Searching YouTube for {query} in {result.browser}."
+    return f"Searching YouTube for {clean_song_query(query)} in {result.browser}."
+
+
+def open_youtube_home(browser: str | None = "brave", **kw) -> str:
+    result = open_url("https://www.youtube.com", browser=browser, **kw)
+    if not result.ok:
+        return result.text
+    return f"Opening YouTube in {result.browser}."
+
+
+# --------------------------------------------------------------------------
+# Media control while a song/video plays (YouTube keys + media keys).
+# --------------------------------------------------------------------------
+
+# action -> (pyautogui key/hotkey, spoken confirmation)
+YOUTUBE_KEYS = {
+    "pause": (("k",), "Paused."),
+    "resume": (("k",), "Playing."),
+    "play": (("k",), "Playing."),
+    "mute": (("m",), "Muted."),
+    "unmute": (("m",), "Unmuted."),
+    "fullscreen": (("f",), "Fullscreen."),
+    "seek_forward": (("l",), "Forward 10 seconds."),
+    "seek_back": (("j",), "Back 10 seconds."),
+    "next": (("shift", "n"), "Next video."),
+    "previous": (("shift", "p"), "Previous video."),
+    "close_tab": (("ctrl", "w"), "Closed the tab."),
+    "volume_up": (("up",), "Volume up."),
+    "volume_down": (("down",), "Volume down."),
+}
+_MEDIA_FALLBACK = {"pause": "playpause", "resume": "playpause",
+                   "play": "playpause", "next": "nexttrack",
+                   "previous": "prevtrack", "stop": "stop",
+                   "mute": "volumemute", "unmute": "volumemute",
+                   "volume_up": "volumeup", "volume_down": "volumedown"}
+
+
+def _focus_browser_window(title_hint: str = "YouTube") -> bool:
+    """Bring the Brave/YouTube window forward so keys land on the video."""
+    try:
+        import pygetwindow as gw
+    except Exception:
+        return False
+    try:
+        windows = [w for w in gw.getAllWindows()
+                   if w.title and (title_hint.lower() in w.title.lower()
+                                   or "brave" in w.title.lower())]
+        if not windows:
+            return False
+        window = windows[0]
+        try:
+            if window.isMinimized:
+                window.restore()
+        except Exception:
+            pass
+        window.activate()
+        return True
+    except Exception:
+        return False
+
+
+def _send_keys(keys: tuple[str, ...]) -> bool:
+    try:
+        import pyautogui
+        if len(keys) == 1:
+            pyautogui.press(keys[0])
+        else:
+            pyautogui.hotkey(*keys)
+        return True
+    except Exception:
+        return False
+
+
+def media_action(action: str, key_sender=None, focuser=None,
+                 platform: str | None = None) -> str:
+    """Pause/mute/next/seek/etc. Focuses Brave/YouTube first when possible,
+    sends the YouTube shortcut, and falls back to system media keys."""
+    action = (action or "").lower().strip()
+    send = key_sender or _send_keys
+    focus = focuser or _focus_browser_window
+    if action == "stop":
+        action = "pause"
+    if action in YOUTUBE_KEYS:
+        keys, confirmation = YOUTUBE_KEYS[action]
+        try:
+            focus()
+        except Exception:
+            pass
+        if send(keys):
+            return confirmation
+        fallback = _MEDIA_FALLBACK.get(action)
+        if fallback and send((fallback,)):
+            return confirmation
+        return ("Media control needs the optional pyautogui package "
+                "(pip install -r requirements-windows.txt).")
+    return "I can pause, resume, mute, unmute, skip, seek, or go fullscreen."
+
+
+def lock_pc(runner=None, platform: str | None = None) -> str:
+    platform = sys.platform if platform is None else platform
+    if platform != "win32":
+        return "Locking the PC is available on Windows."
+    run = runner or (lambda argv: subprocess.Popen(argv, shell=False))
+    try:
+        run(["rundll32.exe", "user32.dll,LockWorkStation"])
+        return "Locking your PC."
+    except (OSError, FileNotFoundError):
+        return "I could not lock the PC just now."
+
+
+def shutdown_pc(minutes: float = 0, runner=None,
+                platform: str | None = None) -> str:
+    platform = sys.platform if platform is None else platform
+    if platform != "win32":
+        return "PC shutdown scheduling is available on Windows."
+    seconds = max(0, int(minutes * 60))
+    run = runner or (lambda argv: subprocess.Popen(argv, shell=False))
+    try:
+        run(["shutdown.exe", "/s", "/t", str(seconds)])
+    except (OSError, FileNotFoundError):
+        return "I could not schedule the shutdown just now."
+    if seconds == 0:
+        return "Shutting down the PC now. Say cancel shutdown quickly to stop it."
+    return (f"PC will shut down in {minutes:g} minutes. "
+            "Say cancel shutdown to stop it.")
+
+
+def cancel_shutdown(runner=None, platform: str | None = None) -> str:
+    platform = sys.platform if platform is None else platform
+    if platform != "win32":
+        return "PC shutdown scheduling is available on Windows."
+    run = runner or (lambda argv: subprocess.Popen(argv, shell=False))
+    try:
+        run(["shutdown.exe", "/a"])
+        return "Shutdown cancelled."
+    except (OSError, FileNotFoundError):
+        return "There was no shutdown to cancel."
 
 
 # --------------------------------------------------------------------------
