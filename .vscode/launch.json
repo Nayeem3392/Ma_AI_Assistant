@@ -1,0 +1,9 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    { "name": "Ma HUD", "type": "debugpy", "request": "launch",
+      "program": "${workspaceFolder}/ma_galaxy.py", "console": "integratedTerminal" },
+    { "name": "Ma Text", "type": "debugpy", "request": "launch",
+      "module": "ma", "args": ["--text"], "console": "integratedTerminal" }
+  ]
+}

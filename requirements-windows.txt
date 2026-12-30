@@ -1,0 +1,4 @@
+# Windows extras: precise volume control via pycaw.
+-r requirements-voice.txt
+pycaw>=20240210
+comtypes>=1.4

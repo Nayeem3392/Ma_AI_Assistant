@@ -1,0 +1,7 @@
+# Voice + media keys + screenshots (optional).
+# Text mode and the HUD work fully without these.
+-r requirements.txt
+pyttsx3>=2.90
+SpeechRecognition>=3.10
+PyAudio>=0.2.14
+pyautogui>=0.9.54

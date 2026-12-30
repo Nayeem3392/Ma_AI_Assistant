@@ -1,11 +1,5 @@
-pywin32
-speechrecognition
-textblob
-pyautogui
-pycaw
-comtypes
-requests
-pyaudio
-wikipedia
-pytube
-ddgs
+# Ma AI Assistant — core (light). Text + HUD work with only these.
+# Optional but recommended: live CPU/RAM/battery for "system info".
+psutil>=5.9
+# Optional AI brain: only used if GEMINI_API_KEY is set in .env.
+google-genai>=1.0
