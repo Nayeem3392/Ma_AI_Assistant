@@ -20,7 +20,7 @@ the HUD/CLI can show "Voice: on (SAPI)" or "Voice: OFF — ..." instead of
 dropping speech on the floor. ``say()`` queues even before the engine is
 ready, so an early greeting is never lost.
 
-Listener: faster-whisper (CTranslate2, CPU int8, base.en by default)
+Listener: faster-whisper (CTranslate2, CPU int8, small.en by default (i7 handles int8 smoothly))
 for accurate local recognition, lazy-loaded in the background so startup
 is never blocked; Google SpeechRecognition is the fallback while the
 model loads or if Whisper is unavailable. MA_STT=auto|whisper|google,
@@ -442,7 +442,7 @@ def doctor_lines(settings, factories=None) -> list[str]:
             lines.append(f"Microphone: PROBLEM ({exc}) — check PyAudio / mic permission")
         lines.append(f"Speech recognition: ok (language {settings.stt_language})")
         engine = getattr(settings, "stt_engine", "auto")
-        model = getattr(settings, "whisper_model", "base.en")
+        model = getattr(settings, "whisper_model", "small.en")
         try:
             import faster_whisper  # noqa: F401
             lines.append(f"Listening model: faster-whisper {model} "
@@ -793,7 +793,9 @@ class Speaker:
 STOP_PHRASES = {"stop", "stop talking", "stop speaking", "please stop",
                 "quiet", "be quiet", "enough", "shut up", "stop it",
                 "ok stop", "okay stop", "ma stop", "jarvis stop",
-                "hey ma stop", "hey jarvis stop"}
+                "hey ma stop", "hey jarvis stop", "pause"}
+# Mishearings of a shouted "stop" over Ma's own voice.
+STOP_LIKE = {"stop", "top", "stap", "stopp", "quiet", "enough", "pause"}
 
 
 def _norm_words(text: str) -> list[str]:
@@ -804,34 +806,100 @@ def is_stop_command(transcript: str, spoken_text: str = "",
                     seconds_since_start: float | None = None) -> bool:
     """True if a transcript heard WHILE Ma speaks is the user saying stop.
 
-    Echo guard: the mic hears Ma's own voice through the speakers, so a
-    transcript that merely matches the text Ma is currently speaking is
-    ignored. A stop word must be prominent — the whole short phrase, or
-    leading it — and a brief grace period after speech starts ignores
-    recognition of the first words. Headphones make this near-perfect;
-    on speakers the guard trades a little sensitivity for no self-stops.
+    Deliberately sensitive (the user shouted "stop" 8 times and Ma kept
+    reading): ANY stop-like word in a short transcript counts, repeated
+    stop always counts, fuzzy mishearings ("top", "stap") count. The
+    only echo guard left: a single stop word that is literally part of
+    the sentence Ma is speaking, unaddressed and unrepeated, is ignored.
+    Energy barge-in (below) is the primary path; this is the backup.
     """
-    if seconds_since_start is not None and seconds_since_start < 0.8:
-        return False  # grace: do not react to the start of my own voice
+    if seconds_since_start is not None and seconds_since_start < 0.3:
+        return False
     words = _norm_words(transcript)
     if not words:
         return False
     phrase = " ".join(words)
     addressed = phrase.startswith(("ma ", "jarvis ", "hey ma ", "hey jarvis "))
-    repeated = words.count("stop") >= 2
-    is_stop = phrase in STOP_PHRASES or repeated or (
-        words[0] == "stop" and len(words) <= 4)
+    stop_hits = sum(1 for w in words if w in STOP_LIKE)
+    repeated = stop_hits >= 2
+    is_stop = (phrase in STOP_PHRASES or repeated
+               or (stop_hits >= 1 and len(words) <= 6))
     if not is_stop:
         return False
-    spoken = " ".join(_norm_words(spoken_text))
-    if spoken and not addressed and not repeated:
-        core = phrase.removeprefix("please ").strip()
-        if core in spoken:
-            return False  # that is my own voice coming back through the mic
-        overlap = sum(1 for w in words if w in spoken.split())
-        if len(words) > 2 and overlap / len(words) > 0.6:
-            return False  # mostly an echo of the paragraph, not a command
+    spoken_words = _norm_words(spoken_text)
+    if spoken_words and not addressed and not repeated:
+        # Echo only if Ma herself just said that stop word in context.
+        if stop_hits == 1 and len(words) == 1 and words[0] in spoken_words:
+            return False
+        overlap = sum(1 for w in words if w in spoken_words)
+        if len(words) > 3 and overlap / len(words) > 0.7:
+            return False
     return True
+
+
+def frame_rms(raw: bytes) -> float:
+    """RMS energy of 16-bit mono PCM bytes (0..32768)."""
+    if len(raw) < 2:
+        return 0.0
+    from array import array
+    samples = array("h")
+    samples.frombytes(raw[: len(raw) - (len(raw) % 2)])
+    if not samples:
+        return 0.0
+    return (sum(s * s for s in samples) / len(samples)) ** 0.5
+
+
+class BargeInDetector:
+    """Energy barge-in while Ma speaks through the speakers.
+
+    The mic hears Ma's own TTS echo at a fairly steady level: that is
+    the baseline, learned in the first moments and tracked slowly.
+    The user shouting "stop" close to the mic is much louder than the
+    echo, so sustained energy well above baseline = user interrupting,
+    with NO recognition latency. Echo alone never triggers.
+    """
+
+    def __init__(self, grace_seconds: float = 0.5,
+                 baseline_seconds: float = 0.6,
+                 ratio: float = 2.0, min_excess: float = 350.0,
+                 sustain_frames: int = 3):
+        self.grace_seconds = grace_seconds
+        self.baseline_seconds = baseline_seconds
+        self.ratio = ratio
+        self.min_excess = min_excess
+        self.sustain_frames = sustain_frames
+        self.baseline: float | None = None
+        self.peak = 0.0
+        self._started: float | None = None
+        self._loud_run = 0
+
+    @property
+    def threshold(self) -> float:
+        base = self.baseline or 0.0
+        return max(base * self.ratio, base + self.min_excess)
+
+    def feed(self, rms: float, now: float) -> bool:
+        """Feed one frame's RMS; True = user is barging in, stop now."""
+        if self._started is None:
+            self._started = now
+        elapsed = now - self._started
+        self.peak = max(self.peak, rms)
+        if elapsed < self.baseline_seconds:
+            # Learn the TTS echo level (median-ish via EMA, ignore spikes
+            # only mildly so a loud echo still sets a high baseline).
+            self.baseline = rms if self.baseline is None else \
+                0.6 * self.baseline + 0.4 * rms
+            return False
+        if elapsed < self.grace_seconds:
+            return False
+        if rms > self.threshold:
+            self._loud_run += 1
+            return self._loud_run >= self.sustain_frames
+        self._loud_run = 0
+        # Track slow echo drift, never chase the user's voice upward.
+        if self.baseline is not None and rms < self.threshold:
+            self.baseline = 0.97 * self.baseline + 0.03 * rms
+        return False
 
 
 
@@ -841,7 +909,9 @@ WHISPER_PROMPT = (
     "open WhatsApp, open Spotify, open VS Code, remove tab, new tab, "
     "close tab, weather, remind me, tell me a joke, more details, "
     "show text, hide text, volume up, volume down, screenshot, "
-    "battery percentage, dark mode, Nayeem."
+    "battery percentage, dark mode, blinding lights, Paro, "
+    "play blinding lights, more details, show text, hide text, "
+    "open downloads folder, type, press enter, Nayeem, Grim-Flame."
 )
 
 
@@ -865,10 +935,29 @@ def audio_to_float32(audio) -> list[float]:
         return [value / 32768.0 for value in samples]
 
 
+def normalize_gain(samples):
+    """Boost quiet captures before Whisper; leave loud audio alone.
+
+    Peak-normalise to 0.9 only when the peak is low (<0.5), with the
+    gain capped so pure noise is not amplified into fake speech.
+    Works for numpy arrays and plain lists (tests)."""
+    try:
+        peak = max((abs(float(s)) for s in samples), default=0.0)
+    except TypeError:
+        return samples
+    if peak <= 0.01 or peak >= 0.5:
+        return samples
+    gain = min(0.9 / peak, 12.0)
+    try:
+        return samples * gain  # numpy path
+    except TypeError:
+        return [float(s) * gain for s in samples]
+
+
 def load_whisper_model(model_name: str):
     """Load faster-whisper on CPU int8 (tuned for i7 / 16 GB / no GPU).
 
-    First use downloads the model (~150 MB for base.en) into the local
+    First use downloads the model (~500 MB for small.en, ~150 MB base.en) into the local
     Hugging Face cache; later starts load from disk.
     """
     from faster_whisper import WhisperModel
@@ -902,13 +991,13 @@ class Listener:
                  microphone_factory=None, recognizer_factory=None,
                  clock=time.monotonic, sleep=time.sleep, log=None,
                  recognition_timeout: float = 8.0,
-                 engine: str = "auto", whisper_model: str = "base.en",
+                 engine: str = "auto", whisper_model: str = "small.en",
                  whisper_factory=None, status_callback=None):
         self.language = language or "en-IN"
         self.engine = (engine or "auto").lower()
         if self.engine not in ("auto", "whisper", "google"):
             self.engine = "auto"
-        self.whisper_model_name = whisper_model or "base.en"
+        self.whisper_model_name = whisper_model or "small.en"
         self._whisper_factory = whisper_factory
         self._status_callback = status_callback
         self._whisper = None
@@ -955,8 +1044,8 @@ class Listener:
                       else self._sr.Recognizer())
         recognizer.dynamic_energy_threshold = False  # no slow drift deafness
         recognizer.energy_threshold = 300
-        recognizer.pause_threshold = 0.6
-        recognizer.non_speaking_duration = 0.35
+        recognizer.pause_threshold = 0.9  # do not cut him off mid-sentence
+        recognizer.non_speaking_duration = 0.5
         return recognizer
 
     def _reset_recognizer(self) -> None:
@@ -1014,20 +1103,34 @@ class Listener:
         return self._whisper_state == "ready" and self._whisper is not None
 
     def _transcribe_whisper(self, audio, phrase_limit: float) -> str | None:
-        samples = audio_to_float32(audio)
-        # Short stop-word chunks get a smaller beam for a fast response;
-        # normal commands get full beam search for accuracy.
+        samples = normalize_gain(audio_to_float32(audio))
+        # Accuracy first: full beam search. Short stop chunks slightly
+        # smaller beam for speed; energy barge-in covers instant stop.
         beam = 3 if phrase_limit <= 3.0 else 5
-        segments, _info = self._whisper.transcribe(
+        segments, info = self._whisper.transcribe(
             samples,
             language=whisper_language(self.language),
             beam_size=beam,
+            best_of=5,
             vad_filter=True,
+            # Gentle VAD: quiet speech must not be trimmed away.
+            vad_parameters={"threshold": 0.35,
+                            "min_silence_duration_ms": 700,
+                            "speech_pad_ms": 300},
             initial_prompt=WHISPER_PROMPT,
             condition_on_previous_text=False,
             temperature=0.0,
         )
+        segments = list(segments)
         text = " ".join(segment.text.strip() for segment in segments).strip()
+        probs = [getattr(s, "avg_logprob", None) for s in segments]
+        probs = [p for p in probs if p is not None]
+        conf = (f" avg_logprob={sum(probs)/len(probs):.2f}" if probs else "")
+        lang_p = getattr(info, "language_probability", None)
+        if lang_p is not None:
+            conf += f" lang_prob={lang_p:.2f}"
+        self._log(f"[Ma listening] backend=whisper:{self.whisper_model_name}"
+                  f"{conf} heard={text!r}")
         return text or None
 
     def _calibrate(self, source, force: bool = False) -> None:
@@ -1099,20 +1202,31 @@ class Listener:
         return bool(names & {"WaitTimeoutError", "UnknownValueError"})
 
     def _listen_once(self, timeout: float, phrase_limit: float,
-                     force_calibrate: bool = False) -> str | None:
+                     force_calibrate: bool = False,
+                     speaking: bool = False) -> str | None:
         self._beat("Listening…")
         # Fresh microphone stream every time: PyAudio streams wedge.
         with self._microphone() as source:
-            self._calibrate(source, force=force_calibrate)
+            if speaking:
+                # Never calibrate over Ma's own voice (it deafens Ma);
+                # drop the threshold so a shouted "stop" is captured.
+                self._recognizer.energy_threshold = min(
+                    float(self._recognizer.energy_threshold), 150)
+                self._recognizer.pause_threshold = 0.35
+            else:
+                self._calibrate(source, force=force_calibrate)
+                self._recognizer.pause_threshold = 0.9
             audio = self._recognizer.listen(
-                source, timeout=timeout, phrase_time_limit=phrase_limit)
+                source, timeout=timeout,
+                phrase_time_limit=min(phrase_limit, 1.5) if speaking
+                else phrase_limit)
         self._beat("Listening… (understanding)")
         text = self._recognize(audio, phrase_limit)
         self._beat("Listening…")
         return text
 
-    def listen(self, timeout: float = 5.0, phrase_limit: float = 14.0,
-               retry: bool = True) -> str | None:
+    def listen(self, timeout: float = 5.0, phrase_limit: float = 16.0,
+               retry: bool = True, speaking: bool = False) -> str | None:
         """Blocking — call from a worker thread. NEVER raises.
 
         Retries once with a rebuilt recogniser + fresh calibration after
@@ -1127,7 +1241,7 @@ class Listener:
             try:
                 text = self._listen_once(
                     timeout, phrase_limit,
-                    force_calibrate=(attempt > 0))
+                    force_calibrate=(attempt > 0), speaking=speaking)
                 self.consecutive_errors = 0
                 self.error = None
                 self._beat("Listening…")
@@ -1151,6 +1265,59 @@ class Listener:
                     self._sleep(min(2.0, 0.25 * (2 ** self.consecutive_errors)))
         self._beat("Listening…")
         return None
+
+
+    def watch_for_stop(self, is_speaking, on_stop=None, beat=None,
+                       max_seconds: float = 120.0) -> bool:
+        """Continuous energy barge-in while Ma speaks. Returns True if
+        the user barged in (on_stop called). The mic stream stays OPEN
+        the whole time — the old listen->recognise cycle closed the mic
+        during recognition, so shouted stops were simply never heard.
+        Falls back to short recognition chunks if no raw stream."""
+        if not self.available:
+            return False
+        detector = BargeInDetector()
+        started = self._clock()
+        try:
+            with self._microphone() as source:
+                stream = getattr(source, "stream", None)
+                if stream is None or not hasattr(stream, "read"):
+                    raise RuntimeError("no raw mic stream")
+                chunk = int(getattr(source, "CHUNK", 1024) or 1024)
+                self._log("[Ma stop] watching for barge-in while speaking")
+                while is_speaking() and \
+                        self._clock() - started < max_seconds:
+                    raw = stream.read(chunk)
+                    if beat:
+                        beat()
+                    if detector.feed(frame_rms(raw), self._clock()):
+                        self._log(
+                            f"[Ma stop] BARGE-IN heard "
+                            f"(peak={detector.peak:.0f} "
+                            f"baseline={detector.baseline or 0:.0f} "
+                            f"threshold={detector.threshold:.0f}) — stopping")
+                        if on_stop:
+                            on_stop()
+                        return True
+                self._log(f"[Ma stop] speech ended, no barge-in "
+                          f"(peak={detector.peak:.0f} "
+                          f"baseline={detector.baseline or 0:.0f})")
+                return False
+        except Exception as exc:
+            self._log(f"[Ma stop] raw stream unavailable ({exc}); "
+                      "falling back to short stop listens")
+        # Fallback: short, low-threshold recognition chunks.
+        while is_speaking() and self._clock() - started < max_seconds:
+            heard = self.listen(timeout=1.5, phrase_limit=1.5,
+                                retry=False, speaking=True)
+            if beat:
+                beat()
+            self._log(f"[Ma stop] fallback heard={heard!r}")
+            if heard and is_stop_command(heard):
+                if on_stop:
+                    on_stop()
+                return True
+        return False
 
 
 class VoiceLoopSupervisor:

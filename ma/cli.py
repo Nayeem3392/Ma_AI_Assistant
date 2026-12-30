@@ -5,15 +5,16 @@ import argparse
 import sys
 import time
 
+from . import __version__
 from .brain import Assistant
 from .presence import PresenceController
 from .config import Settings
 from .voice import (Listener, Speaker, VoiceLoopSupervisor, doctor_lines,
                     is_stop_command, run_voice_test)
 
-BANNER = """
+BANNER = f"""
 ╔══════════════════════════════════════╗
-║   MA  ·  your personal AI assistant  ║
+║   MA v{__version__} · your personal AI assistant  ║
 ║  call "Ma"/"Jarvis" · "sleep" hides  ║
 ╚══════════════════════════════════════╝"""
 
@@ -49,7 +50,7 @@ def run_text(assistant: Assistant, speaker: Speaker) -> int:
 def run_voice(assistant: Assistant, speaker: Speaker) -> int:
     listener = Listener(language=assistant.settings.stt_language,
                      engine=getattr(assistant.settings, 'stt_engine', 'auto'),
-                     whisper_model=getattr(assistant.settings, 'whisper_model', 'base.en'))
+                     whisper_model=getattr(assistant.settings, 'whisper_model', 'small.en'))
     if not listener.available:
         print("Voice input needs: pip install -r requirements-voice.txt")
         print("Falling back to text mode.\n")
@@ -66,16 +67,13 @@ def run_voice(assistant: Assistant, speaker: Speaker) -> int:
     def step(beat) -> bool:
         beat()
         if speaker.is_speaking:
-            heard = listener.listen(timeout=2.0, phrase_limit=2.5,
-                                    retry=False)
-            beat()
-            if heard and is_stop_command(
-                    heard, speaker.current_text,
-                    time.time() - speaker.speaking_started_at):
-                speaker.interrupt()
+            # Continuous barge-in: mic stays open, loud "stop" cuts in.
+            if listener.watch_for_stop(
+                    lambda: speaker.is_speaking,
+                    on_stop=speaker.interrupt, beat=beat):
                 print("\nHeard: stop\nMa: Stopped.")
             return True
-        heard = listener.listen(timeout=4.0, phrase_limit=12.0, retry=False)
+        heard = listener.listen(timeout=4.0, phrase_limit=16.0, retry=False)
         beat()
         if not heard:
             return True
@@ -132,6 +130,8 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--text", action="store_true", help="terminal chat (default)")
     mode.add_argument("--voice", action="store_true", help="microphone + speech")
     mode.add_argument("--hud", action="store_true", help="Jarvis HUD window")
+    parser.add_argument("--version", action="store_true",
+                        help="print Ma version and exit")
     mode.add_argument("--voice-test", action="store_true",
                       help="test every speech backend out loud and report PASS/FAIL")
     mode.add_argument("--doctor", action="store_true",
@@ -158,6 +158,10 @@ def run_doctor(settings: Settings) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.version:
+        print(f"Ma AI Assistant v{__version__}")
+        return 0
+    print(f"Ma AI Assistant v{__version__} starting…")
     settings = Settings.from_env()
     if args.voice_test:
         return run_voice_test_command(settings)

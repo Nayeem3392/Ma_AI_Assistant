@@ -30,21 +30,21 @@ Text mode always works, even with no mic, no speakers and no internet.
   list or code answers expand automatically. Position is remembered,
   drag by the header, always-on-top toggle in the header.
 - **Short answers by default** — knowledge/AI replies are at most **two
-  short paragraphs** (about 40–90 words) so Ma never reads an essay at
+  short paragraphs** (about 30–60 words, 2–3 sentences) so Ma never reads an essay at
   you. Say **"more"**, **"more details"**, **"tell me more"** or
   **"explain in detail"** and only then Ma gives the lengthy version of
   the last topic. Action confirmations stay one line.
 - **Accurate listening (faster-whisper)** — speech recognition now runs
-  locally with **faster-whisper** (CTranslate2, CPU int8, `base.en` by
+  locally with **faster-whisper** (CTranslate2, CPU int8, `small.en` by
   default — tuned for the i7-13620H / 16 GB / no GPU), beam search, voice
   activity detection, and a command-vocabulary prompt (Ma, Jarvis,
   YouTube, Brave, WhatsApp…) so commands are heard accurately. The model
   loads in the background so startup is never blocked; **first run
-  downloads the model once (about 150 MB for base.en)** — the HUD status
+  downloads the model once (about 500 MB for small.en; set MA_WHISPER_MODEL=base.en for ~150 MB)** — the HUD status
   says so, and Google speech recognition covers listening meanwhile and
   as a fallback if Whisper ever fails. Configure with `MA_STT=auto`
   (default) / `whisper` / `google` and `MA_WHISPER_MODEL=tiny.en`
-  (fastest) / `base.en` / `small.en` (most accurate).
+  (fastest) / `base.en` (faster, ~150 MB) / `small.en` (default, most accurate).
 - **Real actions, not theory** — say **"open youtube and play Paro
   song"**, **"play Paro song in youtube"**, **"youtube Paro"** or
   **"play songs"** and Ma opens youtube.com, searches, and plays the
@@ -196,7 +196,7 @@ Copy `.env.example` to `.env`. Everything is optional:
 | `MA_CITY` | Default city for "weather" |
 | `MA_STT_LANGUAGE` | Speech recognition language (default `en-IN`) |
 | `MA_STT` | Listening engine: `auto` (Whisper + Google fallback, default), `whisper`, `google` |
-| `MA_WHISPER_MODEL` | Whisper model: `tiny.en`, `base.en` (default, ~150 MB first-run download), `small.en` |
+| `MA_WHISPER_MODEL` | Whisper model: `tiny.en` (fastest), `base.en` (~150 MB), `small.en` (default, most accurate, ~500 MB first-run download) |
 | `MA_TTS_RATE` / `MA_TTS_VOICE` | Speech speed / preferred voice name |
 | `MA_BROWSER` | Browser for YouTube/sites: `brave` (default), `chrome`, `edge`, `default` |
 
@@ -249,3 +249,35 @@ tests/test_ma.py    headless tests (no Windows/mic/network needed)
 pip install pytest
 pytest -q
 ```
+
+
+## Troubleshooting (v2.1)
+
+**Check you really have the update:** the HUD header and startup banner
+show **v2.1.0**, or run `python -m ma --version`. If it shows anything
+older (big window with chips + transcript always visible, long
+paragraph answers), you are running old code:
+
+```powershell
+git pull
+pip install -r requirements-windows.txt
+python -m ma --version
+python ma_galaxy.py
+```
+
+**Ma does not stop when I say stop:** v2.1 watches the mic continuously
+while speaking (energy barge-in) — shout "stop" and Ma cuts off
+instantly. Backups: click the orb, press **Ctrl+Alt+S** or **Esc**
+(global hotkey, needs the `keyboard` package from
+requirements-windows.txt), or type stop. The console logs
+`[Ma stop] BARGE-IN heard ...` so you can see it working.
+
+**Listening accuracy / mic tips:** default model is Whisper `small.en`
+(CPU int8 — smooth on an i7-13620H/16 GB; first run downloads ~500 MB
+once, Google covers you meanwhile). Options in `.env`:
+`MA_WHISPER_MODEL=tiny.en|base.en|small.en`, `MA_STT=auto|whisper|google`.
+Quiet audio is gain-normalised automatically and the heard text shows
+briefly in the compact status line ("Heard: ...") so you can see what
+Ma understood. For best results: keep the mic 20–40 cm away, reduce
+fan/TV noise, and check Windows Settings → Privacy → Microphone allows
+desktop apps. Headphones make stop-by-voice near-perfect.

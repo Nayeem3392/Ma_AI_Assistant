@@ -1608,7 +1608,7 @@ def test_shorten_answer_two_paragraphs_max_90_words():
         " ".join(f"Sentence {p}-{i} has several useful words here."
                  for i in range(8)) for p in range(5))
     short = answers.shorten_answer(long_text)
-    assert len(short.split()) <= 90
+    assert len(short.split()) <= 60
     assert len([p for p in short.split("\n\n") if p.strip()]) <= 2
     assert answers.shorten_answer("One line.") == "One line."
 
@@ -1641,7 +1641,7 @@ def test_knowledge_answer_short_then_more_details_long(tmp_path, monkeypatch):
     monkeypatch.setattr(knowledge_mod, "wikipedia_answer", lambda q: None)
     assistant = _online_ma(tmp_path)
     reply = assistant.handle("what is photosynthesis")
-    assert len(reply.text.split()) <= 90
+    assert len(reply.text.split()) <= 60
     assert assistant.last_topic == "what is photosynthesis"
     detailed = assistant.handle("more details")
     assert len(detailed.text.split()) > 90
@@ -1669,7 +1669,7 @@ def test_gemini_prompt_short_by_default_detailed_on_request(
     assistant = Assistant(settings, Memory(tmp_path / "g.sqlite3"))
     reply = assistant.handle("what is gravity")
     assert seen["detailed"] is False
-    assert len(reply.text.split()) <= 90
+    assert len(reply.text.split()) <= 60
     assistant.handle("explain in detail")
     assert seen["detailed"] is True
 
@@ -1700,7 +1700,8 @@ def test_hide_text_routing(ma, phrase):
 def test_looks_like_text_panel():
     assert answers.looks_like_text_panel("```python\nprint(1)\n```")
     assert answers.looks_like_text_panel("- a\n- b\n- c")
-    assert answers.looks_like_text_panel("word " * 150)
+    assert answers.looks_like_text_panel("word " * 250)
+    assert not answers.looks_like_text_panel("word " * 60)  # short answer stays compact
     assert not answers.looks_like_text_panel("Playing Paro on YouTube.")
 
 
@@ -1830,3 +1831,125 @@ def test_stt_config_from_env(monkeypatch, tmp_path):
     settings = Settings.from_env(root=tmp_path)
     assert settings.stt_engine == "whisper"
     assert settings.whisper_model == "small.en"
+
+
+# -- v2.1: barge-in stop, short wiki answers, listening accuracy -------------
+from ma.voice import BargeInDetector, frame_rms, normalize_gain
+
+
+def test_barge_in_echo_only_never_triggers():
+    det = BargeInDetector()
+    t = 0.0
+    for _ in range(100):  # steady TTS echo at RMS ~800 with wobble
+        t += 0.064
+        assert det.feed(800 + (50 if int(t * 10) % 2 else -50), t) is False
+
+
+def test_barge_in_loud_user_voice_triggers():
+    det = BargeInDetector()
+    t = 0.0
+    for _ in range(20):  # echo baseline ~700
+        t += 0.064
+        det.feed(700, t)
+    triggered = False
+    for _ in range(10):  # user shouts "stop stop" close to mic
+        t += 0.064
+        triggered = det.feed(6000, t) or triggered
+    assert triggered is True
+
+
+def test_stop_fuzzy_and_repeated():
+    spoken = "Blinding Lights is a song by the Weeknd from After Hours."
+    assert is_stop_command("stop stop stop", spoken) is True
+    assert is_stop_command("top", spoken) is True       # misheard stop
+    assert is_stop_command("stap", spoken) is True
+    assert is_stop_command("please stop now", spoken) is True
+    assert is_stop_command("pause", spoken) is True
+
+
+def test_watch_for_stop_with_fake_stream():
+    import struct
+    frames = [struct.pack("<1024h", *([700] * 1024))] * 20 + \
+             [struct.pack("<1024h", *([7000] * 1024))] * 10
+
+    class Stream:
+        def read(self, chunk):
+            return frames.pop(0) if frames else struct.pack(
+                "<1024h", *([700] * 1024))
+
+    class Mic:
+        CHUNK = 1024
+        stream = Stream()
+        def __enter__(self):
+            return self
+        def __exit__(self, *exc):
+            return False
+
+    listener = _fake_listener(lambda: "stop")
+    listener._microphone_factory = Mic
+    stopped = []
+    clock = [0.0]
+    listener._clock = lambda: clock.__setitem__(0, clock[0] + 0.064) or clock[0]
+    assert listener.watch_for_stop(lambda: True,
+                                   on_stop=lambda: stopped.append(1)) is True
+    assert stopped == [1]
+
+
+def test_frame_rms_and_gain_normalisation():
+    import struct
+    assert frame_rms(struct.pack("<100h", *([1000] * 100))) == pytest.approx(1000)
+    quiet = normalize_gain([0.05, -0.05, 0.02])
+    assert max(abs(s) for s in quiet) == pytest.approx(0.6)  # capped gain 12x
+    loud = [0.9, -0.8]
+    assert normalize_gain(loud) is loud  # untouched
+    assert normalize_gain([0.0, 0.0]) == [0.0, 0.0]
+
+
+def test_wikipedia_paragraph_trimmed_short(tmp_path, monkeypatch):
+    wiki = ('"Blinding Lights" is a song by Canadian singer-songwriter '
+            'the Weeknd, from his fourth studio album, After Hours. '
+            'The song was released through XO and Republic Records on '
+            'November 29, 2019, as the album second single. It is a '
+            'synth-pop, electropop, dance-pop, new wave, and synthwave '
+            'track, which lyrically addresses the importance of a '
+            'partner, and the desire to see them at night. It was '
+            'written by the Weeknd, Max Martin, Oscar Holter, Belly, '
+            'and DaHeala, while being produced by the former three.')
+    monkeypatch.setattr(knowledge_mod, "duckduckgo_answer", lambda q: None)
+    monkeypatch.setattr(knowledge_mod, "wikipedia_answer", lambda q: wiki)
+    assistant = _online_ma(tmp_path)
+    reply = assistant.handle("blinding lights")
+    assert len(reply.text.split()) <= 60
+    assert reply.show_text is False  # stays compact, no auto-expand
+    assert len(assistant.handle("more details").text.split()) > 60
+
+
+def test_play_blinding_lights_never_theory(ma, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(actions, "play_youtube",
+                        lambda q, browser="brave": seen.update(q=q) or
+                        f"Playing {q} on YouTube in Brave.")
+    reply = ma.handle("play blinding lights")
+    assert reply.intent == "youtube_play" and seen["q"] == "blinding lights"
+    # Bare title after playing = play it again, not Wikipedia.
+    reply = ma.handle("blinding lights")
+    assert reply.intent == "youtube_play"
+
+
+def test_fuzzy_command_corrections():
+    assert correct_command("remove tab") == "remove tab"
+    assert correct_command("opn youtube") == "open youtube"
+    assert "stop" in correct_command("stop")
+
+
+def test_version_label_and_cli():
+    from ma import __version__
+    from ma.cli import build_parser, main
+    assert __version__ == "2.1.0"
+    assert main(["--version"]) == 0
+    assert build_parser().parse_args(["--version"]).version is True
+
+
+def test_default_whisper_model_small_en(tmp_path, monkeypatch):
+    monkeypatch.delenv("MA_WHISPER_MODEL", raising=False)
+    assert Settings.from_env(root=tmp_path).whisper_model == "small.en"

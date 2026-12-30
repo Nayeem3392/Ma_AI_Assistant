@@ -25,7 +25,7 @@ import time
 import tkinter as tk
 from tkinter import font as tkfont
 
-from . import answers
+from . import __version__, answers
 from .brain import Assistant
 from .presence import PresenceController
 from .voice import Listener, Speaker, VoiceLoopSupervisor, is_stop_command
@@ -50,7 +50,7 @@ class Hud:
         self.speaker = speaker
         self.listener = Listener(language=assistant.settings.stt_language,
                  engine=getattr(assistant.settings, 'stt_engine', 'auto'),
-                 whisper_model=getattr(assistant.settings, 'whisper_model', 'base.en'))
+                 whisper_model=getattr(assistant.settings, 'whisper_model', 'small.en'))
         self.presence = PresenceController(
             awake=bool(getattr(assistant.settings, "start_awake", False)))
         self.voice_on = bool(assistant.settings.voice_enabled)
@@ -88,7 +88,7 @@ class Hud:
         # Summoned window: compact orb card, hidden until summoned.
         # Text panel expands only on demand ("show text" / expand button).
         self.hud = tk.Toplevel(self.root)
-        self.hud.title("Ma — AI Assistant")
+        self.hud.title(f"Ma v{__version__} — AI Assistant")
         pos_x, pos_y = self._load_position(sw, sh)
         self.hud.geometry(f"{COMPACT_W}x{COMPACT_H}+{pos_x}+{pos_y}")
         self.hud.minsize(COMPACT_W, COMPACT_H)
@@ -111,19 +111,39 @@ class Hud:
             window.bind_all("<Control-Alt-m>", lambda _e: self._toggle())
             window.bind_all("<Control-Alt-M>", lambda _e: self._toggle())
             window.bind_all("<Escape>", lambda _e: self._stop_speaking())
+        self._register_global_hotkeys()
+        print(f"Ma AI Assistant v{__version__} — compact HUD, "
+              "say stop / click orb / Ctrl+Alt+S to cut speech")
         self._say("Ma", "Online. Call Ma or Jarvis, click the orb, or type below. "
                         "Say sleep to hide me.")
         self.root.after(16, self._tick)
         self.root.after(60, self._poll)
         self._start_voice_loop()
 
+    def _register_global_hotkeys(self) -> None:
+        """System-wide Ctrl+Alt+S (and Esc while speaking) stop, if the
+        optional `keyboard` package is installed. Never fatal."""
+        try:
+            import keyboard
+        except Exception:
+            return
+        def stop() -> None:
+            if self.speaker.is_speaking:
+                self._events.put(("stop_speaking", "stop (hotkey)", ""))
+        try:
+            keyboard.add_hotkey("ctrl+alt+s", stop)
+            keyboard.add_hotkey("esc", stop)
+        except Exception:
+            pass
+
     # -- layout ------------------------------------------------------------
     def _build(self) -> None:
         header = tk.Frame(self.hud, bg=BG)
-        header.pack(fill="x", padx=16, pady=(12, 0))
-        title_font = tkfont.Font(family="Segoe UI", size=20, weight="bold")
+        header.pack(fill="x", padx=12, pady=(8, 0))
+        title_font = tkfont.Font(family="Segoe UI", size=16, weight="bold")
         tk.Label(header, text="MA", font=title_font, fg=INK, bg=BG).pack(side="left")
-        tk.Label(header, text="  AI ASSISTANT", font=("Segoe UI", 9),
+        tk.Label(header, text=f"  AI ASSISTANT  v{__version__}",
+                 font=("Segoe UI", 9),
                  fg=MUTED, bg=BG).pack(side="left", pady=(8, 0))
         self.expand_button = tk.Button(
             header, text="⤢ Text", command=lambda: self._set_expanded(
@@ -145,9 +165,10 @@ class Hud:
         header.bind("<ButtonPress-1>", self._drag_start)
         header.bind("<B1-Motion>", self._drag_move)
 
-        self.canvas = tk.Canvas(self.hud, width=COMPACT_W, height=140, bg=BG,
+        self.canvas = tk.Canvas(self.hud, width=COMPACT_W, height=104, bg=BG,
                                 highlightthickness=0)
         self.canvas.pack(fill="x")
+        self.canvas.bind("<Button-1>", lambda _e: self._orb_clicked())
 
         self.status = tk.Label(self.hud, text="● IDLE — ready", fg=MUTED, bg=BG,
                                font=("Segoe UI", 9, "bold"))
@@ -180,7 +201,7 @@ class Hud:
 
         bar = tk.Frame(self.hud, bg=BG)
         self.bar = bar
-        bar.pack(fill="x", padx=14, pady=(8, 14))
+        bar.pack(fill="x", padx=10, pady=(6, 10))
         self.entry = tk.Entry(bar, bg=PANEL, fg=INK, relief="flat",
                               font=("Segoe UI", 12), insertbackground=INK)
         self.entry.pack(side="left", fill="x", expand=True, ipady=9, padx=(0, 8))
@@ -241,7 +262,7 @@ class Hud:
         else:
             self.chips.pack_forget()
             self.transcript.pack_forget()
-            self.canvas.configure(height=140)
+            self.canvas.configure(height=104)
             self.expand_button.configure(text="⤢ Text")
             target_w, target_h = COMPACT_W, COMPACT_H
         # Anchor the bottom-right corner so it grows up/left, not off-screen.
@@ -281,8 +302,11 @@ class Hud:
         self.root.geometry(f"+{wx + event.x_root - ox}+{wy + event.y_root - oy}")
 
     def _mini_release(self, _event: tk.Event) -> None:
-        if not self._mini_moved:  # a click, not a drag: summon
-            self._summon()
+        if not self._mini_moved:  # a click, not a drag
+            if self.speaker.is_speaking:
+                self._stop_speaking("stop (orb click)")
+            else:
+                self._summon()
 
     def _mini_menu(self, event: tk.Event) -> None:
         menu = tk.Menu(self.root, tearoff=0, bg=PANEL, fg=INK,
@@ -445,19 +469,16 @@ class Hud:
             beat()
             return True
         if self.speaker.is_speaking:
-            # Mid-paragraph: short listens ONLY for stop/pause/mute so
-            # the user can cut Ma off. Echo-guarded.
-            heard = self.listener.listen(timeout=2.0, phrase_limit=2.5,
-                                         retry=False)
-            beat()
-            if heard and is_stop_command(
-                    heard, self.speaker.current_text,
-                    time.time() - self.speaker.speaking_started_at):
-                self._events.put(("stop_speaking", heard, ""))
+            # Mid-speech: continuous energy barge-in, mic stays OPEN.
+            # Shouting "stop" cuts Ma off instantly, no recognition wait.
+            if self.listener.watch_for_stop(
+                    lambda: self.speaker.is_speaking,
+                    on_stop=self.speaker.interrupt, beat=beat):
+                self._events.put(("stop_speaking", "stop", ""))
             return True
         # Awake (incl. while a song plays: pause/mute/next/stop) or
         # asleep (wake phrases only, enforced by PresenceController).
-        heard = self.listener.listen(timeout=4.0, phrase_limit=12.0,
+        heard = self.listener.listen(timeout=4.0, phrase_limit=16.0,
                                      retry=False)
         beat()
         if heard and not self._voice_stop.is_set():
@@ -605,6 +626,10 @@ class Hud:
         self.transcript.configure(state="disabled")
         self.transcript.see("end")
 
+    def _orb_clicked(self) -> None:
+        if self.speaker.is_speaking:
+            self._stop_speaking("stop (orb click)")
+
     def _stop_speaking(self, heard: str = "stop") -> None:
         self.speaker.interrupt()
         self._say("You", heard)
@@ -637,6 +662,9 @@ class Hud:
             self._events.put(("exit", "", ""))
 
     def _handle_heard(self, heard: str) -> None:
+        # Show what was heard briefly in the compact status line.
+        self.listen_status.configure(text=f"Heard: {heard[:60]}",
+                                     fg="#7dd3fc")
         decision = self.presence.feed(heard, source="voice")
         if decision.action == "ignore":
             return  # asleep: background talk, or debounced repeat wake

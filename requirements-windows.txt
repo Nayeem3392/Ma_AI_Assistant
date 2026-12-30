@@ -6,4 +6,5 @@ pycaw>=20240210
 comtypes>=1.4
 pygetwindow>=0.0.9
 pyperclip>=1.8  # unicode dictation typing via clipboard paste
-faster-whisper>=1.0  # accurate local listening (CPU int8, base.en); first run downloads ~150 MB model
+faster-whisper>=1.0  # accurate local listening (CPU int8, small.en default); first run downloads ~500 MB model
+keyboard>=0.13  # global Ctrl+Alt+S / Esc stop hotkey

@@ -1,7 +1,7 @@
 """Answer-length policy: short by default, detail only on request.
 
-Default spoken replies are at most two short paragraphs (about 40-90
-words). A lengthy answer is given only when the user asks for more:
+Default spoken replies are at most two short paragraphs (about 30-60
+words, 2-3 sentences). A lengthy answer is given only when the user asks for more:
 "more", "more details", "explain in detail", "tell me more", ...
 """
 from __future__ import annotations
@@ -9,7 +9,8 @@ from __future__ import annotations
 import re
 
 MAX_PARAGRAPHS = 2
-MAX_WORDS = 90
+MAX_WORDS = 60
+MAX_SENTENCES = 3
 DETAIL_MAX_WORDS = 650
 
 _MORE_PHRASES = {
@@ -56,14 +57,18 @@ def shorten_answer(text: str, max_paragraphs: int = MAX_PARAGRAPHS,
     paragraphs = [p.strip() for p in re.split(r"\n\s*\n", cleaned) if p.strip()]
     kept: list[str] = []
     words_left = max_words
+    sentences_left = MAX_SENTENCES
     for paragraph in paragraphs[:max_paragraphs]:
         flat = " ".join(paragraph.split())
         chosen: list[str] = []
         for sentence in _sentences(flat):
+            if sentences_left <= 0:
+                break
             count = len(sentence.split())
             if count <= words_left:
                 chosen.append(sentence)
                 words_left -= count
+                sentences_left -= 1
             elif not chosen and not kept:
                 # One very long sentence: keep its first max_words words.
                 chosen.append(" ".join(sentence.split()[:words_left]).rstrip(",;:") + ".")
@@ -104,4 +109,5 @@ def looks_like_text_panel(text: str) -> bool:
     lines = [ln for ln in text.splitlines() if ln.strip()]
     list_lines = sum(1 for ln in lines
                      if re.match(r"\s*(?:[-*•]|\d+[.)])\s+", ln))
-    return len(text) > 500 or len(lines) > 6 or list_lines >= 3
+    # Normal short answers (<=60 words) must NEVER auto-expand the HUD.
+    return len(text) > 900 or len(lines) > 10 or list_lines >= 3

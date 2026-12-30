@@ -293,6 +293,13 @@ class Assistant:
             return reply
         text = correct_command(text)
         reply = self._route(text.lower().strip(" .!"), text)
+        # Final safety net: knowledge/AI answers are ALWAYS short unless
+        # detail was explicitly requested (action=show_text) — no path
+        # (Wikipedia, DuckDuckGo, Gemini) can read a long paragraph.
+        if reply.intent in ("knowledge", "gemini") and \
+                reply.action != "show_text":
+            reply.text = answers.shorten_answer(reply.text)
+            reply.show_text = False
         if reply.intent != "repeat":
             self.last_reply_text = reply.text
         self.memory.log("assistant", reply.text)
@@ -323,6 +330,10 @@ class Assistant:
         if "your name" in t or t in ("who are you", "introduce yourself"):
             return Reply(f"I am {s.name}, your personal AI assistant. "
                          "I remember things, run your tasks, and answer questions.", "identity")
+        if t in ("what version", "which version", "version",
+                 "what is your version"):
+            from . import __version__
+            return Reply(f"I am Ma version {__version__}.", "version")
         if "how are you" in t:
             return Reply("Running smooth and ready. How are you?", "chat")
 
@@ -898,6 +909,19 @@ class Assistant:
             when = f"in {minutes:g} minutes" if minutes else "now"
             return Reply(f"Shut down your PC {when}? Say yes to confirm, "
                          "or anything else to cancel.", "confirm")
+
+        # --- Bare song title right after playing: play it, no theory ------
+        # e.g. after a song, just "blinding lights" means play that song.
+        if (self.media_playing or self.last_youtube_title) and \
+                1 <= len(low.split()) <= 6 and \
+                not re.match(r"(who|what|where|when|why|how|open|search|"
+                             r"close|remove|show|hide)\b", low):
+            reply_text = actions.play_youtube(text, browser=browser)
+            self.media_playing = True
+            self.media_paused = False
+            m_title = re.match(r"Playing (.+) on YouTube", reply_text)
+            self.last_youtube_title = m_title.group(1) if m_title else text
+            return Reply(reply_text, "youtube_play")
 
         # --- Open an app or a site, for real --------------------------------
         m = re.match(r"open\s+(.+)$", text, re.IGNORECASE)
