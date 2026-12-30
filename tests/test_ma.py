@@ -1130,3 +1130,469 @@ def test_supervisor_survives_step_exceptions():
         time.sleep(0.02)
     sup.stop()
     assert calls["n"] >= 8 and sup.errors == 3
+
+
+# -- Desktop control: Brave tabs, windows, typing, PC features -------------
+from ma import desktop
+
+
+class FakeWindow:
+    def __init__(self, title, events=None):
+        self.title = title
+        self.events = events if events is not None else []
+        self.isMinimized = False
+        self.isMaximized = False
+
+    def activate(self):
+        self.events.append(("activate", self.title))
+
+    def restore(self):
+        self.isMinimized = False
+        self.events.append(("restore", self.title))
+
+    def minimize(self):
+        self.isMinimized = True
+        self.events.append(("minimize", self.title))
+
+    def maximize(self):
+        self.isMaximized = True
+        self.events.append(("maximize", self.title))
+
+    def close(self):
+        self.events.append(("close", self.title))
+
+
+@pytest.mark.parametrize("action,keys", [
+    ("close_tab", [("ctrl", "w")]),
+    ("new_tab", [("ctrl", "t")]),
+    ("next_tab", [("ctrl", "tab")]),
+    ("previous_tab", [("ctrl", "shift", "tab")]),
+    ("reopen_tab", [("ctrl", "shift", "t")]),
+    ("close_all_tabs", [("ctrl", "shift", "w")]),
+    ("refresh", [("ctrl", "r")]),
+    ("back", [("alt", "left")]),
+    ("forward", [("alt", "right")]),
+    ("zoom_in", [("ctrl", "+")]),
+    ("zoom_out", [("ctrl", "-")]),
+    ("zoom_reset", [("ctrl", "0")]),
+    ("fullscreen", [("f11",)]),
+    ("scroll_down", [("pagedown",)]),
+    ("scroll_up", [("pageup",)]),
+    ("page_top", [("home",)]),
+    ("page_bottom", [("end",)]),
+    ("new_window", [("ctrl", "n")]),
+    ("private_window", [("ctrl", "shift", "n")]),
+    ("history", [("ctrl", "h")]),
+    ("browser_downloads", [("ctrl", "j")]),
+    ("address_bar", [("ctrl", "l")]),
+    ("print_page", [("ctrl", "p")]),
+])
+def test_browser_action_focuses_brave_then_sends_keys(action, keys):
+    events = []
+    brave = FakeWindow("YouTube - Brave", events)
+    other = FakeWindow("WhatsApp", events)
+    sent = []
+    text = desktop.browser_action(
+        action, windows=[other, brave],
+        key_sender=lambda k: sent.append(k) or True,
+        sleeper=lambda _s: None)
+    assert sent == keys
+    assert events == [("activate", "YouTube - Brave")]
+    assert text
+
+
+def test_browser_action_never_sends_tab_keys_without_brave():
+    sent = []
+    text = desktop.browser_action(
+        "close_tab", windows=[FakeWindow("Untitled - Notepad")],
+        key_sender=lambda k: sent.append(k) or True)
+    assert sent == []  # Ctrl+W must not land in Notepad
+    assert "could not find a Brave window" in text
+
+
+def test_browser_copy_link_and_bookmark_sequences():
+    brave = FakeWindow("Example - Brave")
+    sent = []
+    assert desktop.browser_action(
+        "copy_link", windows=[brave],
+        key_sender=lambda k: sent.append(k) or True,
+        sleeper=lambda _s: None) == "Copied the page link."
+    assert sent == [("ctrl", "l"), ("ctrl", "c"), ("escape",)]
+    sent.clear()
+    assert desktop.browser_action(
+        "bookmark", windows=[brave],
+        key_sender=lambda k: sent.append(k) or True,
+        sleeper=lambda _s: None) == "Bookmarked this page."
+    assert sent == [("ctrl", "d"), ("enter",)]
+
+
+def test_find_window_aliases_and_browser_matching():
+    events = []
+    windows = [FakeWindow("WhatsApp", events),
+               FakeWindow("main.py - Visual Studio Code", events),
+               FakeWindow("GitHub - Brave", events)]
+    assert desktop.find_window("vs code", windows).title.endswith("Code")
+    assert desktop.find_window("watsapp", windows).title == "WhatsApp"
+    assert desktop.find_browser_window("brave", windows).title == \
+        "GitHub - Brave"
+    assert desktop.find_browser_window("chrome", windows) is None
+    assert desktop.find_window("spotify", windows) is None
+
+
+def test_new_tab_search_and_find_on_page_sequences():
+    brave = FakeWindow("Brave")
+    sent, typed = [], []
+    text = desktop.new_tab_search(
+        "best laptops", windows=[brave],
+        key_sender=lambda k: sent.append(k) or True,
+        typer=lambda t: typed.append(t), sleeper=lambda _s: None)
+    assert "new Brave tab" in text
+    assert sent == [("ctrl", "t"), ("enter",)]
+    assert typed == ["best laptops"]
+    sent.clear(); typed.clear()
+    text = desktop.find_on_page(
+        "price", windows=[brave],
+        key_sender=lambda k: sent.append(k) or True,
+        typer=lambda t: typed.append(t), sleeper=lambda _s: None)
+    assert text == "Finding 'price' on this page."
+    assert sent == [("ctrl", "f"), ("enter",)] and typed == ["price"]
+    # No Brave window: direct search URL fallback, still a real action.
+    opened = {}
+    def opener(url, browser="brave"):
+        opened.update(url=url, browser=browser)
+        return actions.ActionResult("", url=url, browser="Brave")
+    text = desktop.new_tab_search("paro", windows=[], opener=opener)
+    assert "Searching for paro in Brave" in text
+    assert opened["url"].endswith("search?q=paro")
+
+
+@pytest.mark.parametrize("command,action", [
+    ("remove tab", "close_tab"), ("close this tab", "close_tab"),
+    ("remove the open tab", "close_tab"), ("tab close", "close_tab"),
+    ("new tab", "new_tab"), ("open tab", "new_tab"),
+    ("open new tab", "new_tab"), ("next tab", "next_tab"),
+    ("switch tab", "next_tab"), ("previous tab", "previous_tab"),
+    ("reopen closed tab", "reopen_tab"), ("refresh page", "refresh"),
+    ("reload the page", "refresh"), ("go forward", "forward"),
+    ("zoom in", "zoom_in"), ("zoom out", "zoom_out"),
+    ("reset zoom", "zoom_reset"), ("copy link", "copy_link"),
+    ("copy address", "copy_link"), ("bookmark this", "bookmark"),
+    ("scroll down", "scroll_down"), ("scroll up", "scroll_up"),
+    ("top of page", "page_top"), ("bottom of the page", "page_bottom"),
+    ("private window", "private_window"), ("browser history", "history"),
+    ("address bar", "address_bar"),
+])
+def test_tab_command_phrases_route_to_browser(ma, monkeypatch,
+                                              command, action):
+    seen = {}
+    monkeypatch.setattr(desktop, "browser_action",
+                        lambda a, browser="brave", **kw:
+                        seen.update(action=a) or "Done.")
+    reply = ma.handle(command)
+    assert reply.intent == "browser" and seen["action"] == action
+
+
+def test_go_back_and_fullscreen_context(ma, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(desktop, "browser_action",
+                        lambda a, browser="brave", **kw:
+                        seen.update(browser=a) or "Browser.")
+    monkeypatch.setattr(actions, "media_action",
+                        lambda a, **kw: seen.update(media=a) or "Media.")
+    assert ma.handle("go back").text == "Browser."
+    assert seen["browser"] == "back"
+    assert ma.handle("fullscreen").text == "Browser."
+    ma.media_playing = True
+    ma.media_paused = False
+    assert ma.handle("go back").text == "Media."
+    assert seen["media"] == "seek_back"
+    assert ma.handle("fullscreen").text == "Media."
+    assert seen["media"] == "fullscreen"
+
+
+def test_close_all_tabs_and_brave_confirm_first(ma, monkeypatch):
+    calls = []
+    monkeypatch.setattr(desktop, "browser_action",
+                        lambda a, browser="brave", **kw:
+                        calls.append(("browser", a)) or "Closed tabs.")
+    monkeypatch.setattr(desktop, "close_app",
+                        lambda name, **kw:
+                        calls.append(("app", name)) or "Closed Brave.")
+    reply = ma.handle("close all tabs")
+    assert "confirm" in reply.text.lower() and calls == []
+    assert ma.handle("no").text.startswith("Cancelled") and calls == []
+    ma.handle("close all tabs")
+    assert ma.handle("yes").text == "Closed tabs."
+    assert calls == [("browser", "close_all_tabs")]
+    reply = ma.handle("close brave")
+    assert "confirm" in reply.text.lower() and len(calls) == 1
+    assert ma.handle("yes").text == "Closed Brave."
+    assert calls[-1] == ("app", "brave")
+
+
+def test_window_actions_min_max_switch_snap_desktop():
+    events = []
+    brave = FakeWindow("YouTube - Brave", events)
+    spotify = FakeWindow("Spotify", events)
+    windows = [brave, spotify]
+    assert desktop.window_action(
+        "minimize", "brave", windows=windows) == "Minimized Brave."
+    assert brave.isMinimized
+    assert desktop.window_action(
+        "maximize", "spotify", windows=windows) == "Maximized Spotify."
+    assert spotify.isMaximized
+    assert desktop.window_action(
+        "switch", "spotify", windows=windows) == "Switched to Spotify."
+    sent = []
+    assert desktop.window_action(
+        "show_desktop", key_sender=lambda k: sent.append(k) or True) == \
+        "Showing the desktop."
+    assert desktop.window_action(
+        "snap_left", "spotify", windows=windows,
+        key_sender=lambda k: sent.append(k) or True) == \
+        "Snapped the window to the left."
+    assert desktop.window_action(
+        "snap_right", key_sender=lambda k: sent.append(k) or True) == \
+        "Snapped the window to the right."
+    assert sent == [("win", "d"), ("win", "left"), ("win", "right")]
+    assert "could not find" in desktop.window_action(
+        "switch", "discord", windows=windows)
+
+
+def test_close_app_window_taskkill_and_not_open():
+    events = []
+    whatsapp = FakeWindow("WhatsApp", events)
+    assert desktop.close_app("whatsapp", windows=[whatsapp],
+                             platform="win32") == "Closed WhatsApp."
+    assert ("close", "WhatsApp") in events
+    # No window but confirmed process: taskkill argv, no shell.
+    argv_seen = []
+    text = desktop.close_app(
+        "spotify", windows=[], platform="win32",
+        process_checker=lambda image: image == "Spotify.exe",
+        runner=lambda argv: argv_seen.append(argv))
+    assert text == "Closed Spotify."
+    assert argv_seen == [["taskkill.exe", "/IM", "Spotify.exe"]]
+    assert desktop.close_app(
+        "discord", windows=[], platform="win32",
+        process_checker=lambda image: False) == \
+        "Discord does not seem to be open."
+    assert desktop.needs_close_confirmation("word") is True
+    assert desktop.needs_close_confirmation("whatsapp") is False
+    assert desktop.needs_close_confirmation("unknown app") is True
+
+
+def test_close_app_brain_confirmation_only_for_risky(ma, monkeypatch):
+    calls = []
+    monkeypatch.setattr(desktop, "close_app",
+                        lambda name, **kw:
+                        calls.append(name) or f"Closed {name}.")
+    assert ma.handle("close whatsapp").intent == "close_app"
+    assert calls == ["whatsapp"]
+    reply = ma.handle("close word")
+    assert "confirm" in reply.text.lower() and calls == ["whatsapp"]
+    assert ma.handle("yes").text == "Closed word."
+    assert calls == ["whatsapp", "word"]
+    # Close YouTube keeps media handling, never app-close/confirm.
+    monkeypatch.setattr(actions, "media_action",
+                        lambda a, **kw: "Closed the tab.")
+    assert ma.handle("close youtube").intent == "media"
+
+
+def test_type_text_ascii_unicode_and_shortcuts():
+    typed = []
+    assert desktop.type_text(
+        "Hello Nayeem!", typer=lambda t: typed.append(t)) == \
+        "Typed: Hello Nayeem!"
+    assert typed == ["Hello Nayeem!"]
+    clipboard, sent = [], []
+    assert desktop.type_text(
+        "hello \u2728", clipboard_setter=lambda t: clipboard.append(t) or True,
+        key_sender=lambda k: sent.append(k) or True) == "Typed: hello \u2728"
+    assert clipboard == ["hello \u2728"] and sent == [("ctrl", "v")]
+    sent.clear()
+    assert desktop.press_key(
+        "enter", key_sender=lambda k: sent.append(k) or True) == \
+        "Pressed enter."
+    assert desktop.press_key(
+        "escape", key_sender=lambda k: sent.append(k) or True) == \
+        "Pressed escape."
+    assert sent == [("enter",), ("escape",)]
+    for action, keys in [("select_all", ("ctrl", "a")),
+                         ("copy", ("ctrl", "c")), ("paste", ("ctrl", "v")),
+                         ("cut", ("ctrl", "x")), ("undo", ("ctrl", "z")),
+                         ("redo", ("ctrl", "y")), ("save", ("ctrl", "s"))]:
+        sent.clear()
+        assert desktop.edit_shortcut(
+            action, key_sender=lambda k: sent.append(k) or True)
+        assert sent == [keys]
+
+
+def test_open_folder_and_recycle_bin(tmp_path):
+    opened = []
+    for name in ("downloads", "documents", "desktop", "pictures"):
+        (tmp_path / name.title()).mkdir()
+    assert desktop.open_folder(
+        "downloads", home=tmp_path,
+        opener=lambda p: opened.append(p)) == "Opening Downloads folder."
+    assert opened[-1].endswith("Downloads")
+    assert desktop.open_folder(
+        "recycle bin", platform="win32",
+        opener=lambda p: opened.append(p)) == "Opening Recycle Bin."
+    assert opened[-1] == "shell:RecycleBinFolder"
+    assert "could not find" in desktop.open_folder(
+        "music", home=tmp_path, opener=lambda p: None)
+
+
+class _Result:
+    def __init__(self, stdout="", returncode=0):
+        self.stdout, self.returncode = stdout, returncode
+
+
+def test_battery_wifi_brightness_dark_and_recycle():
+    class Battery:
+        percent, power_plugged = 82.4, True
+    assert desktop.battery_status(provider=lambda: Battery()) == \
+        "Battery is at 82 percent and charging."
+    assert "could not read a battery" in desktop.battery_status(
+        provider=lambda: None)
+
+    def wifi_runner(argv, **kw):
+        assert argv[0].endswith("netsh.exe") and kw["shell"] is False
+        return _Result("State : connected\nSSID : HomeNet\nSignal : 90%\n")
+    assert desktop.wifi_action(
+        "status", runner=wifi_runner, platform="win32") == \
+        "Wi-Fi is connected, connected to HomeNet, signal 90%."
+    assert "administrator rights" in desktop.wifi_action(
+        "off", is_admin=lambda: False, platform="win32")
+    calls = []
+    def admin_runner(argv, **kw):
+        calls.append(argv)
+        return _Result()
+    assert desktop.wifi_action(
+        "off", runner=admin_runner, is_admin=lambda: True,
+        platform="win32") == "Wi-Fi turned off."
+    assert "admin=disabled" in calls[0]
+
+    scripts = []
+    def brightness_runner(argv, **kw):
+        scripts.append(argv[-1])
+        return _Result("60\n") if "CurrentBrightness" in argv[-1] \
+            else _Result()
+    assert desktop.brightness_action(
+        "up", runner=brightness_runner, platform="win32") == \
+        "Brightness set to 70 percent."
+    assert "Brightness=70" in scripts[-1]
+    assert desktop.brightness_action(
+        "set", level=150, runner=brightness_runner,
+        platform="win32") == "Brightness set to 100 percent."
+
+    class Registry:
+        def __init__(self):
+            self.values = {"AppsUseLightTheme": 1,
+                           "SystemUsesLightTheme": 1}
+        def get(self, name):
+            return self.values.get(name)
+        def set(self, name, value):
+            self.values[name] = value
+    registry = Registry()
+    assert desktop.dark_mode_action(
+        "on", registry=registry, platform="win32") == "Dark mode on."
+    assert registry.values == {"AppsUseLightTheme": 0,
+                               "SystemUsesLightTheme": 0}
+    assert desktop.dark_mode_action(
+        "toggle", registry=registry, platform="win32") == "Light mode on."
+    assert desktop.empty_recycle_bin(
+        runner=lambda: 0, platform="win32") == "Recycle Bin emptied."
+
+
+def test_desktop_feature_phrases_route_action_first(ma, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(desktop, "type_text",
+                        lambda text, **kw: seen.update(typed=text)
+                        or f"Typed: {text}")
+    assert ma.handle("type Hello Everyone").intent == "type"
+    assert seen["typed"] == "Hello Everyone"
+    monkeypatch.setattr(desktop, "press_key",
+                        lambda name, **kw: seen.update(pressed=name)
+                        or "Pressed.")
+    assert ma.handle("press enter").intent == "press_key"
+    assert seen["pressed"] == "enter"
+    monkeypatch.setattr(desktop, "edit_shortcut",
+                        lambda action, **kw: seen.update(edit=action)
+                        or "Done.")
+    for phrase, action in [("select all", "select_all"), ("copy", "copy"),
+                           ("paste", "paste"), ("cut", "cut"),
+                           ("undo", "undo"), ("redo", "redo"),
+                           ("save", "save")]:
+        assert ma.handle(phrase).intent == "shortcut"
+        assert seen["edit"] == action
+    monkeypatch.setattr(desktop, "open_folder",
+                        lambda name, **kw: seen.update(folder=name)
+                        or "Opening folder.")
+    assert ma.handle("open downloads folder").intent == "folder"
+    assert seen["folder"] == "downloads"
+    monkeypatch.setattr(desktop, "battery_status",
+                        lambda **kw: "Battery is at 82 percent.")
+    assert ma.handle("battery percentage").intent == "battery"
+    monkeypatch.setattr(desktop, "wifi_action",
+                        lambda action, **kw: seen.update(wifi=action)
+                        or "Wi-Fi.")
+    assert ma.handle("wifi status").intent == "wifi"
+    assert seen["wifi"] == "status"
+    assert ma.handle("turn wifi off").intent == "wifi"
+    assert seen["wifi"] == "off"
+    monkeypatch.setattr(
+        desktop, "brightness_action",
+        lambda action, level=None, **kw:
+        seen.update(brightness=(action, level)) or "Brightness.")
+    assert ma.handle("brightness up").intent == "brightness"
+    assert seen["brightness"] == ("up", None)
+    assert ma.handle("brightness 70").intent == "brightness"
+    assert seen["brightness"] == ("set", 70)
+    monkeypatch.setattr(desktop, "dark_mode_action",
+                        lambda mode, **kw: seen.update(theme=mode)
+                        or "Dark mode on.")
+    assert ma.handle("dark mode on").intent == "theme"
+    assert seen["theme"] == "on"
+    # Empty recycle bin confirms first.
+    emptied = []
+    monkeypatch.setattr(desktop, "empty_recycle_bin",
+                        lambda **kw: emptied.append(True)
+                        or "Recycle Bin emptied.")
+    reply = ma.handle("empty recycle bin")
+    assert "confirm" in reply.text.lower() and emptied == []
+    assert ma.handle("yes").text == "Recycle Bin emptied."
+    assert emptied == [True]
+
+
+def test_window_and_new_tab_search_phrases(ma, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(
+        desktop, "window_action",
+        lambda action, app="", browser="brave", **kw:
+        seen.update(action=action, app=app) or "Window done.")
+    for phrase, action, app in [
+            ("minimize brave", "minimize", "brave"),
+            ("maximize spotify", "maximize", "spotify"),
+            ("switch to whatsapp", "switch", "whatsapp"),
+            ("show desktop", "show_desktop", ""),
+            ("snap left", "snap_left", ""),
+            ("snap spotify right", "snap_right", "spotify")]:
+        assert ma.handle(phrase).intent == "window"
+        assert (seen["action"], seen["app"]) == (action, app)
+    monkeypatch.setattr(
+        desktop, "new_tab_search",
+        lambda query, browser="brave", **kw:
+        seen.update(query=query) or "Searching.")
+    reply = ma.handle("open new tab and search best laptops")
+    assert reply.intent == "browser" and seen["query"] == "best laptops"
+    monkeypatch.setattr(
+        desktop, "find_on_page",
+        lambda query, browser="brave", **kw:
+        seen.update(find=query) or "Finding.")
+    assert ma.handle("find price on page").intent == "browser"
+    assert seen["find"] == "price"
+    # Notes: take note / read my notes.
+    ma.handle("take note buy milk")
+    assert "buy milk" in ma.handle("read my notes").text

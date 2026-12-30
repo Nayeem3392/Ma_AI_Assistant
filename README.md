@@ -65,6 +65,34 @@ Text mode always works, even with no mic, no speakers and no internet.
 - **Memory** — "remember that my favourite colour is blue" →
   "what is my favourite colour". Notes, todos, reminders and timers are
   saved in SQLite and survive restarts. Destructive actions ask first.
+- **Brave tab control** — **"remove tab"** / **"close this tab"** closes
+  the open tab, **"new tab"** / **"open tab"** opens one, and
+  **"open new tab and search best laptops"** searches in a new tab.
+  Also **"next tab"**, **"previous tab"**, **"reopen closed tab"**,
+  **"refresh page"**, **"go back"** / **"go forward"** (browser history;
+  during a song these still seek), **"zoom in/out/reset"**,
+  **"copy link"**, **"bookmark this"**, **"find price on page"**,
+  **"scroll down/up"**, **"top/bottom of page"**, **"private window"**,
+  **"browser history"**, **"address bar"** and **"print page"**.
+  Ma focuses your Brave window first and never sends tab keys to another
+  app by mistake. **"Close all tabs"** and **"close Brave"** ask first.
+- **Window & app control** — **"close WhatsApp"**, **"close Spotify"**
+  (apps with possible unsaved work, like Word or VS Code, ask first),
+  **"minimize Brave"**, **"maximize Spotify"**, **"switch to VS Code"**,
+  **"show desktop"**, **"snap left/right"**, **"switch window"**,
+  **"clipboard history"**, **"task view"**, **"emoji panel"** and
+  **"dictation"**.
+- **Typing & shortcuts** — **"type hello everyone"** types into the
+  focused field (unicode included), **"press enter/escape/tab"**,
+  **"select all"**, **"copy"**, **"paste"**, **"cut"**, **"undo"**,
+  **"redo"** and **"save"**.
+- **Folders & PC features** — **"open downloads folder"**,
+  **"open documents/desktop/pictures"**, **"battery percentage"**,
+  **"Wi-Fi status"** (turning Wi-Fi on/off honestly needs administrator
+  rights; **"open Wi-Fi settings"** opens the right page),
+  **"brightness up/down"**, **"brightness 70"**, **"dark mode on/off"**,
+  **"light mode"**, **"empty recycle bin"** (asks first),
+  **"take note …"** and **"read my notes"**.
 - **Skills** — time/date, weather (no API key), safe calculator, unit
   conversion, real app/site opening and YouTube playback in Brave
   (argv-only launching, no shell injection), media/volume control,
@@ -159,7 +187,16 @@ Copy `.env.example` to `.env`. Everything is optional:
 `next` · `close youtube` · `open whatsapp` · `open spotify` ·
 `search google for best laptops` · `stop` (while Ma is talking) ·
 `louder` · `volume 40` · `lock my pc` · `system info` ·
-`tell me a joke` · `who is Alan Turing`
+`tell me a joke` · `who is Alan Turing` · `remove tab` · `new tab` ·
+`open new tab and search best laptops` · `next tab` ·
+`reopen closed tab` · `refresh page` · `zoom in` · `copy link` ·
+`bookmark this` · `find price on page` · `scroll down` ·
+`close whatsapp` · `minimize brave` · `switch to vs code` ·
+`show desktop` · `snap left` · `type hello everyone` ·
+`press enter` · `select all` · `copy` · `paste` · `undo` · `save` ·
+`open downloads folder` · `battery percentage` · `wifi status` ·
+`brightness up` · `dark mode on` · `empty recycle bin` ·
+`take note buy milk` · `read my notes`
 
 ## Project layout
 
@@ -169,6 +206,7 @@ ma/
   brain.py          intent router + fuzzy command correction + confirmations
   memory.py         SQLite facts / notes / todos / reminders / history
   actions.py        real actions: YouTube playback in Brave, app launching
+  desktop.py        Brave tabs, windows/apps, typing, folders, PC features
   skills.py         media, volume, system info, jokes (re-exports actions)
   knowledge.py      Gemini -> DuckDuckGo -> Wikipedia -> honest offline
   calc.py           safe AST calculator + unit conversion

@@ -12,6 +12,11 @@ from pathlib import Path
 # re-exported here so existing imports keep working.
 from .actions import (SITES, media_action, open_app, open_site,  # noqa: F401
                       play_youtube, valid_url, web_search, youtube_search)
+from .desktop import (battery_status, brightness_action, browser_action,  # noqa: F401
+                      close_app, dark_mode_action, edit_shortcut,
+                      empty_recycle_bin, find_on_page, new_tab_search,
+                      open_folder, press_key, type_text, wifi_action,
+                      window_action)
 
 
 JOKES = [

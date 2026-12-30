@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from . import actions, knowledge, skills
+from . import actions, desktop, knowledge, skills
 from .calc import CalcError, calculate, convert, format_number
 from .config import Settings
 from .memory import Memory
@@ -26,7 +26,15 @@ COMMAND_WORDS = ["weather", "remind", "reminder", "timer", "calculate", "convert
                  "list", "next", "previous", "stop", "sleep", "hide", "dismiss",
                  "jarvis", "wake", "brave", "whatsapp", "spotify",
                  "telegram", "discord", "quiet", "enough", "fullscreen",
-                 "louder", "softer", "repeat", "lock"]
+                 "louder", "softer", "repeat", "lock", "close", "remove",
+                 "tab", "tabs", "new", "refresh", "reload", "zoom",
+                 "bookmark", "scroll", "minimize", "maximize", "switch",
+                 "desktop", "snap", "type", "press", "copy", "paste",
+                 "battery", "brightness", "wifi", "recycle", "downloads",
+                 "documents", "pictures", "folder", "window", "restore",
+                 "reopen", "closed", "top", "bottom", "read", "page",
+                 "find", "bookmark", "private", "incognito", "history",
+                 "select", "cut", "undo", "redo", "save", "take"]
 _SYNONYMS = [
     (r"^(?:please )?(?:launch|start|run) ", "open "),
     (r"^(?:please )?put on ", "play "),
@@ -122,6 +130,25 @@ HELP = """Here is what I can do — just ask naturally:
 • While a song plays: "pause", "resume", "mute", "unmute", "next",
   "previous", "forward", "back", "fullscreen", "close youtube",
   "volume up", "louder", "volume 40"
+• Brave tabs: "remove tab", "close this tab", "new tab",
+  "open new tab and search best laptops", "next tab", "previous tab",
+  "reopen closed tab", "close all tabs" (asks first), "refresh page",
+  "go back", "go forward", "zoom in", "zoom out", "zoom reset",
+  "copy link", "bookmark this", "find price on page", "scroll down",
+  "scroll up", "top of page", "bottom of page", "private window",
+  "browser history", "address bar"
+• Windows & apps: "close whatsapp", "close word" (asks first),
+  "minimize brave", "maximize spotify", "switch to vs code",
+  "show desktop", "snap left", "snap right", "switch window",
+  "close brave" (asks first)
+• Typing & shortcuts: "type hello everyone", "press enter",
+  "press escape", "select all", "copy", "paste", "cut", "undo",
+  "redo", "save"
+• Folders & PC: "open downloads folder", "open documents",
+  "open desktop folder", "open pictures", "battery percentage",
+  "wifi status", "brightness up", "brightness 70", "dark mode on",
+  "light mode", "empty recycle bin" (asks first), "clipboard history",
+  "task view", "emoji panel", "dictation"
 • Search & sites: "search google for best laptops", "open example.com"
 • PC: "take a screenshot", "lock my pc" (asks first),
   "shutdown pc in 10 minutes" (asks first), "cancel shutdown"
@@ -142,6 +169,7 @@ class Assistant:
         self.on_reminder = None  # callable(str) set by UI/CLI
         self.is_speaking = lambda: False  # set by UI/CLI (stop vs media)
         self._pending_confirm: str | None = None
+        self._pending_payload: str = ""
         self._pending_shutdown_minutes: float = 0
         self.media_playing = False       # a YouTube song/video is playing
         self.media_paused = False
@@ -202,11 +230,14 @@ class Assistant:
         if self._pending_confirm:
             answer = text.lower().strip(" .!")
             pending, self._pending_confirm = self._pending_confirm, None
+            payload, self._pending_payload = self._pending_payload, ""
             if pending == "exit_assistant" and answer in (
                     "sleep", "hide", "just sleep", "go to sleep"):
                 reply = Reply("Going to sleep. Call Ma or Jarvis when you need me.",
                               "sleep", action="hide")
-            elif answer in ("yes", "yeah", "yep", "confirm", "do it", "sure", "ok", "okay"):
+            elif answer in ("yes", "yeah", "yep", "confirm", "do it", "sure",
+                            "ok", "okay", "yes close it", "close it",
+                            "yes do it", "go ahead"):
                 if pending == "exit_assistant":
                     reply = Reply("Shutting down. Goodbye.", "exit",
                                   exit=True, action="exit")
@@ -219,6 +250,23 @@ class Assistant:
                 elif pending == "shutdown_pc":
                     reply = Reply(actions.shutdown_pc(
                         self._pending_shutdown_minutes), "shutdown_pc")
+                elif pending == "close_all_tabs":
+                    self.media_playing = False
+                    self.media_paused = False
+                    reply = Reply(desktop.browser_action(
+                        "close_all_tabs",
+                        browser=getattr(self.settings, "browser", "brave")),
+                        "browser")
+                elif pending == "close_browser":
+                    self.media_playing = False
+                    self.media_paused = False
+                    reply = Reply(desktop.close_app(payload), "close_app")
+                elif pending == "close_app":
+                    reply = Reply(desktop.close_app(payload), "close_app")
+                elif pending == "empty_recycle_bin":
+                    reply = Reply(desktop.empty_recycle_bin(), "recycle_bin")
+                elif pending == "close_current_window":
+                    reply = Reply(desktop.close_current_window(), "window")
                 else:
                     reply = Reply("Done.", "confirm")
             else:
@@ -294,11 +342,13 @@ class Assistant:
             return self._reminder(t, original)
 
         # notes & todos
-        m = re.match(r"(?:note|take a note|write down)[:\s]+(.+)$", original, re.IGNORECASE)
+        m = re.match(r"(?:note|take a note|take note|write down|"
+                     r"make a note)[:\s]+(.+)$", original, re.IGNORECASE)
         if m:
             self.memory.add_note(m.group(1).strip())
             return Reply("Note saved.", "note")
-        if t in ("show notes", "my notes", "list notes", "show my notes"):
+        if t in ("show notes", "my notes", "list notes", "show my notes",
+                 "read notes", "read my notes", "read the notes"):
             notes = self.memory.notes()
             return Reply("\n".join(f"• {n}" for n in notes) or "No notes yet.", "note")
         m = re.match(r"(?:add )?(?:todo|task)[:\s]+(.+)$", original, re.IGNORECASE)
@@ -384,6 +434,274 @@ class Assistant:
         return self._knowledge(original)
 
 
+    # -- desktop control: tabs, windows, typing, PC features --------------
+    def _desktop_actions(self, low: str, text: str,
+                         browser: str) -> Reply | None:
+        """Brave tab/window/app control. Checked before media/knowledge so
+        'remove tab' closes the tab instead of explaining tabs."""
+        # Destructive browser actions confirm first.
+        if low in ("close all tabs", "close every tab", "remove all tabs",
+                   "close all the tabs"):
+            self._pending_confirm = "close_all_tabs"
+            return Reply("Close all tabs in this browser window? "
+                         "Say yes to confirm, or anything else to cancel.",
+                         "confirm")
+        if low in ("close brave", "close browser", "close the browser",
+                   "close chrome", "close edge", "quit brave",
+                   "exit brave", "close brave browser"):
+            target = "chrome" if "chrome" in low else \
+                "edge" if "edge" in low else "brave"
+            self._pending_confirm = "close_browser"
+            self._pending_payload = target
+            label = target.title()
+            return Reply(f"Close {label} and all its tabs? "
+                         "Say yes to confirm, or anything else to cancel.",
+                         "confirm")
+        if low in ("close window", "close this window",
+                   "close current window"):
+            self._pending_confirm = "close_current_window"
+            return Reply("Close the current window? Unsaved work may be "
+                         "lost. Say yes to confirm, or anything else "
+                         "to cancel.", "confirm")
+
+        # New tab + search, in one breath.
+        m = re.match(r"(?:open\s+)?(?:a\s+)?new tab(?:\s+and)?\s+"
+                     r"(?:search(?:\s+for)?|google(?:\s+for)?)\s+(.+)$",
+                     text, re.IGNORECASE)
+        if m:
+            return Reply(desktop.new_tab_search(
+                m.group(1).strip(), browser=browser), "browser")
+        # Find on page beats web search.
+        m = re.match(r"(?:find|search(?:\s+for)?)\s+(.+?)\s+"
+                     r"(?:on|in)\s+(?:the\s+|this\s+)?page$",
+                     text, re.IGNORECASE)
+        if m:
+            return Reply(desktop.find_on_page(
+                m.group(1).strip(), browser=browser), "browser")
+
+        browser_map = {
+            "close tab": "close_tab", "close this tab": "close_tab",
+            "close the tab": "close_tab", "remove tab": "close_tab",
+            "remove this tab": "close_tab", "remove the tab": "close_tab",
+            "tab close": "close_tab", "delete tab": "close_tab",
+            "remove open tab": "close_tab",
+            "remove the open tab": "close_tab",
+            "close open tab": "close_tab",
+            "close current tab": "close_tab",
+            "remove current tab": "close_tab",
+            "new tab": "new_tab", "open tab": "new_tab",
+            "open the tab": "new_tab",
+            "open a tab": "new_tab", "open new tab": "new_tab",
+            "open a new tab": "new_tab", "create new tab": "new_tab",
+            "next tab": "next_tab", "switch tab": "next_tab",
+            "switch tabs": "next_tab", "change tab": "next_tab",
+            "previous tab": "previous_tab", "prev tab": "previous_tab",
+            "last tab": "previous_tab",
+            "reopen closed tab": "reopen_tab", "reopen tab": "reopen_tab",
+            "restore closed tab": "reopen_tab",
+            "refresh": "refresh", "refresh page": "refresh",
+            "reload": "refresh", "reload page": "refresh",
+            "refresh the page": "refresh", "reload the page": "refresh",
+            "go forward": "forward", "forward page": "forward",
+            "next page": "forward",
+            "zoom in": "zoom_in", "zoom out": "zoom_out",
+            "zoom reset": "zoom_reset", "reset zoom": "zoom_reset",
+            "normal zoom": "zoom_reset",
+            "copy link": "copy_link", "copy address": "copy_link",
+            "copy url": "copy_link", "copy page link": "copy_link",
+            "bookmark this": "bookmark", "bookmark page": "bookmark",
+            "bookmark this page": "bookmark", "add bookmark": "bookmark",
+            "scroll down": "scroll_down", "scroll up": "scroll_up",
+            "page down": "scroll_down", "page up": "scroll_up",
+            "top of page": "page_top", "top of the page": "page_top",
+            "go to top": "page_top", "scroll to top": "page_top",
+            "bottom of page": "page_bottom",
+            "bottom of the page": "page_bottom",
+            "go to bottom": "page_bottom", "scroll to bottom": "page_bottom",
+            "new window": "new_window", "open new window": "new_window",
+            "private window": "private_window",
+            "incognito": "private_window",
+            "open incognito": "private_window",
+            "open private window": "private_window",
+            "browser history": "history", "open history": "history",
+            "browser downloads": "browser_downloads",
+            "address bar": "address_bar", "open address bar": "address_bar",
+            "print page": "print_page", "print this page": "print_page",
+        }
+        # Context: during a song, go back/fullscreen are YouTube controls.
+        if low == "go back" and not (self.media_playing
+                                     and not self.media_paused):
+            return Reply(desktop.browser_action("back", browser=browser),
+                         "browser")
+        if low in ("fullscreen", "full screen") and not (
+                self.media_playing and not self.media_paused):
+            return Reply(desktop.browser_action("fullscreen",
+                                                browser=browser), "browser")
+        if low in browser_map:
+            action = browser_map[low]
+            if action == "close_tab":
+                self.media_playing = False
+                self.media_paused = False
+            return Reply(desktop.browser_action(action, browser=browser),
+                         "browser")
+
+        # Typing / keys / editing shortcuts (focused app).
+        m = re.match(r"(?:type|dictate)\s*[:\-]?\s+(.+)$", text,
+                     re.IGNORECASE | re.DOTALL)
+        if m:
+            typed = m.group(1).strip().strip('"')
+            return Reply(desktop.type_text(typed), "type")
+        m = re.match(r"write\s+(?!down\b)(.+)$", text,
+                     re.IGNORECASE | re.DOTALL)
+        if m and low not in ("write down",):
+            return Reply(desktop.type_text(m.group(1).strip()), "type")
+        m = re.match(r"press\s+(?:the\s+)?(.+?)(?:\s+key)?$", low)
+        if m:
+            return Reply(desktop.press_key(m.group(1).strip()), "press_key")
+        edit_map = {
+            "select all": "select_all", "select everything": "select_all",
+            "copy": "copy", "copy this": "copy", "copy it": "copy",
+            "paste": "paste", "paste it": "paste", "paste this": "paste",
+            "cut": "cut", "cut this": "cut", "undo": "undo",
+            "undo that": "undo", "redo": "redo", "save": "save",
+            "save file": "save", "save this": "save",
+            "save the file": "save",
+        }
+        if low in edit_map:
+            return Reply(desktop.edit_shortcut(edit_map[low]), "shortcut")
+
+        # Folders (before generic open-app lookup).
+        m = re.match(r"open\s+(?:my\s+|the\s+)?"
+                     r"(downloads?|documents?|docs|desktop|pictures?|"
+                     r"music|videos?|home|recycle bin|trash)"
+                     r"(?:\s+folder)?$", low)
+        if m:
+            return Reply(desktop.open_folder(m.group(1)), "folder")
+        if low in ("open wifi settings", "open wi-fi settings",
+                   "wifi settings", "wi-fi settings"):
+            return Reply(desktop.open_wifi_settings(), "wifi")
+
+        # Battery / Wi-Fi / brightness / theme / recycle bin.
+        if low in ("battery", "battery percentage", "battery status",
+                   "battery level", "how much battery",
+                   "what is the battery percentage",
+                   "check battery", "battery percent"):
+            return Reply(desktop.battery_status(), "battery")
+        if low in ("wifi status", "wi-fi status", "check wifi",
+                   "is wifi on", "wifi"):
+            return Reply(desktop.wifi_action("status"), "wifi")
+        m = re.match(r"(?:turn\s+)?(?:wifi|wi-fi)\s+(on|off)$", low) or \
+            re.match(r"turn\s+(on|off)\s+(?:the\s+)?(?:wifi|wi-fi)$", low)
+        if m:
+            return Reply(desktop.wifi_action(m.group(1)), "wifi")
+        if low in ("brightness", "brightness status",
+                   "what is the brightness", "check brightness"):
+            return Reply(desktop.brightness_action("status"), "brightness")
+        if low in ("brightness up", "increase brightness",
+                   "brighter", "make it brighter"):
+            return Reply(desktop.brightness_action("up"), "brightness")
+        if low in ("brightness down", "decrease brightness",
+                   "dimmer", "make it dimmer", "reduce brightness"):
+            return Reply(desktop.brightness_action("down"), "brightness")
+        m = re.match(r"(?:set\s+)?brightness(?:\s+to)?\s+(\d{1,3})"
+                     r"(?:\s*percent)?$", low)
+        if m:
+            return Reply(desktop.brightness_action(
+                "set", level=int(m.group(1))), "brightness")
+        if low in ("dark mode", "dark mode on", "turn on dark mode",
+                   "enable dark mode"):
+            return Reply(desktop.dark_mode_action("on"), "theme")
+        if low in ("dark mode off", "turn off dark mode",
+                   "disable dark mode", "light mode", "light mode on",
+                   "turn on light mode"):
+            return Reply(desktop.dark_mode_action("off"), "theme")
+        if low in ("toggle dark mode", "switch dark mode",
+                   "toggle theme", "switch theme"):
+            return Reply(desktop.dark_mode_action("toggle"), "theme")
+        if low in ("is dark mode on", "dark mode status", "theme status"):
+            return Reply(desktop.dark_mode_action("status"), "theme")
+        if low in ("empty recycle bin", "clear recycle bin",
+                   "empty trash", "clear trash",
+                   "empty the recycle bin"):
+            self._pending_confirm = "empty_recycle_bin"
+            return Reply("Empty the Recycle Bin permanently? "
+                         "Say yes to confirm, or anything else to cancel.",
+                         "confirm")
+
+        # Desktop / window keys.
+        desktop_keys = {
+            "show desktop": "show_desktop", "go to desktop": "show_desktop",
+            "switch window": "switch_window",
+            "switch windows": "switch_window",
+            "clipboard history": "clipboard_history",
+            "open clipboard": "clipboard_history",
+            "task view": "task_view", "open task view": "task_view",
+            "emoji panel": "emoji_panel", "open emoji": "emoji_panel",
+            "dictation": "dictation", "start dictation": "dictation",
+        }
+        if low in desktop_keys:
+            return Reply(desktop.window_action(desktop_keys[low],
+                                               browser=browser), "window")
+        m = re.match(r"snap\s+(?:(.+?)\s+)?(?:to\s+the\s+)?(left|right)$",
+                     low)
+        if m:
+            app = (m.group(1) or "").strip()
+            if app in ("window", "this window", "it"):
+                app = ""
+            return Reply(desktop.window_action(
+                f"snap_{m.group(2)}", app, browser=browser), "window")
+        m = re.match(r"snap\s+(left|right)(?:\s+(.+))?$", low)
+        if m:
+            return Reply(desktop.window_action(
+                f"snap_{m.group(1)}", (m.group(2) or "").strip(),
+                browser=browser), "window")
+
+        # Minimize / maximize / restore / switch / close an app window.
+        if low in ("maximize", "maximise", "maximize window",
+                   "maximise window"):
+            return Reply(desktop.window_action(
+                "maximize", "window", browser=browser), "window")
+        if low in ("minimize window", "minimise window",
+                   "minimize browser", "minimise browser"):
+            return Reply(desktop.window_action(
+                "minimize", "window", browser=browser), "window")
+        if low in ("restore window", "restore browser"):
+            return Reply(desktop.window_action(
+                "restore", "window", browser=browser), "window")
+        m = re.match(r"(minimize|minimise|maximize|maximise|restore)\s+"
+                     r"(?:the\s+)?(.+)$", low)
+        if m:
+            verb = {"minimise": "minimize",
+                    "maximise": "maximize"}.get(m.group(1), m.group(1))
+            target = re.sub(r"\s+window$", "", m.group(2).strip())
+            return Reply(desktop.window_action(
+                verb, target, browser=browser), "window")
+        m = re.match(r"(?:switch|go|bring me)\s+to\s+(?:the\s+)?(.+)$", low)
+        if m and m.group(1).strip() not in ("sleep", "desktop", "top",
+                                            "bottom"):
+            target = re.sub(r"\s+window$", "", m.group(1).strip())
+            return Reply(desktop.window_action(
+                "switch", target, browser=browser), "window")
+        m = re.match(r"(?:close|quit|exit|kill)\s+(?:the\s+)?(.+)$", low)
+        if m:
+            target = re.sub(r"\s+(?:app|application|window)$", "",
+                            m.group(1).strip())
+            # Media/site phrases keep their existing handling.
+            if target in ("youtube", "song", "video", "music",
+                          "the song", "assistant", "ma", "jarvis"):
+                return None
+            matched = actions.match_app(target)
+            label = matched[1].display if matched else target.title()
+            if desktop.needs_close_confirmation(target):
+                self._pending_confirm = "close_app"
+                self._pending_payload = target
+                return Reply(
+                    f"Close {label}? Unsaved work may be lost. "
+                    "Say yes to confirm, or anything else to cancel.",
+                    "confirm")
+            return Reply(desktop.close_app(target), "close_app")
+        return None
+
     # -- real actions: play / open / stop (never theory) -------------------
     def _actions(self, t: str, original: str) -> Reply | None:
         """Action commands, checked before knowledge/Gemini so 'open
@@ -409,6 +727,11 @@ class Assistant:
                 self.media_paused = True
                 return Reply(actions.media_action("pause"), "media")
             return Reply(actions.media_action("pause"), "media")
+
+        # --- Desktop control: tabs/windows/typing/PC (action-first) -------
+        desktop_reply = self._desktop_actions(low, text, browser)
+        if desktop_reply is not None:
+            return desktop_reply
 
         # --- Media transport while a song/video plays ----------------------
         media_map = {
