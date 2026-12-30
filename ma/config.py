@@ -35,6 +35,8 @@ class Settings:
     voice_enabled: bool = True
     start_awake: bool = False
     stt_language: str = "en-IN"
+    stt_engine: str = "auto"  # auto | whisper | google (MA_STT)
+    whisper_model: str = "base.en"  # MA_WHISPER_MODEL: tiny.en/base.en/small.en
     browser: str = "brave"  # brave | chrome | edge | default (MA_BROWSER)
     tts_rate: int = 175
     tts_voice: str = ""
@@ -58,6 +60,8 @@ class Settings:
             voice_enabled=os.environ.get("MA_VOICE", "1") not in ("0", "false", "no"),
             start_awake=os.environ.get("MA_START_AWAKE", "") in ("1", "true", "yes"),
             stt_language=os.environ.get("MA_STT_LANGUAGE", "en-IN") or "en-IN",
+            stt_engine=(os.environ.get("MA_STT", "auto") or "auto").lower(),
+            whisper_model=os.environ.get("MA_WHISPER_MODEL", "base.en") or "base.en",
             browser=(os.environ.get("MA_BROWSER", "brave") or "brave").lower(),
             tts_rate=int(os.environ.get("MA_TTS_RATE", "175") or 175),
             tts_voice=os.environ.get("MA_TTS_VOICE", ""),

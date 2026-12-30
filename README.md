@@ -9,7 +9,7 @@ Text mode always works, even with no mic, no speakers and no internet.
 - **Summon / sleep presence** — Ma lives as a small floating arc-reactor
   orb on your screen (always on top, draggable). Call **"Ma"** or
   **"Jarvis"** — "hey jarvis", "wake up ma", "ma come here" — or click the
-  orb, and the full HUD animates in, listening. While asleep only wake
+  orb, and a **compact orb card** (about 260×300) animates in, listening. While asleep only wake
   phrases act; background talk is ignored. Say **"sleep"**, **"hide"**,
   **"go away"** or **"that's all"** and Ma shrinks back to the mini orb.
   **"Show yourself"** / **"come back"** summons again. Only
@@ -18,11 +18,33 @@ Text mode always works, even with no mic, no speakers and no internet.
   orb for Open / Sleep / Voice on-off / Exit. **Ctrl+Alt+M** toggles
   summon/sleep while the app has focus (Tkinter cannot register a true
   system-wide hotkey without extra dependencies). Set `MA_START_AWAKE=1`
-  in `.env` to start with the full HUD open instead of the mini orb.
-- **Jarvis HUD** — dark glass window with a realistic arc-reactor orb that
+  in `.env` to start summoned (compact) instead of the mini orb.
+- **Compact Jarvis HUD, text on demand** — the summoned window is a small
+  floating orb card (about 260×300): realistic arc-reactor orb that
   breathes when idle, ripples while listening, spins while thinking and
-  pulses while speaking. Chat transcript, quick-action chips, drag by the
-  header, always-on-top toggle.
+  pulses while speaking, plus status, mic and a small input. **No chat
+  text is shown by default.** Say **"show text"**, **"show the answer"**,
+  **"I want to see"** or **"expand"** (or click **⤢ Text**) and the full
+  panel with transcript + quick-action chips appears; **"hide text"**,
+  **"shrink"** or **"minimize yourself"** goes back to compact. Long,
+  list or code answers expand automatically. Position is remembered,
+  drag by the header, always-on-top toggle in the header.
+- **Short answers by default** — knowledge/AI replies are at most **two
+  short paragraphs** (about 40–90 words) so Ma never reads an essay at
+  you. Say **"more"**, **"more details"**, **"tell me more"** or
+  **"explain in detail"** and only then Ma gives the lengthy version of
+  the last topic. Action confirmations stay one line.
+- **Accurate listening (faster-whisper)** — speech recognition now runs
+  locally with **faster-whisper** (CTranslate2, CPU int8, `base.en` by
+  default — tuned for the i7-13620H / 16 GB / no GPU), beam search, voice
+  activity detection, and a command-vocabulary prompt (Ma, Jarvis,
+  YouTube, Brave, WhatsApp…) so commands are heard accurately. The model
+  loads in the background so startup is never blocked; **first run
+  downloads the model once (about 150 MB for base.en)** — the HUD status
+  says so, and Google speech recognition covers listening meanwhile and
+  as a fallback if Whisper ever fails. Configure with `MA_STT=auto`
+  (default) / `whisper` / `google` and `MA_WHISPER_MODEL=tiny.en`
+  (fastest) / `base.en` / `small.en` (most accurate).
 - **Real actions, not theory** — say **"open youtube and play Paro
   song"**, **"play Paro song in youtube"**, **"youtube Paro"** or
   **"play songs"** and Ma opens youtube.com, searches, and plays the
@@ -173,6 +195,8 @@ Copy `.env.example` to `.env`. Everything is optional:
 | `MA_USER_NAME` | Your name, for greetings |
 | `MA_CITY` | Default city for "weather" |
 | `MA_STT_LANGUAGE` | Speech recognition language (default `en-IN`) |
+| `MA_STT` | Listening engine: `auto` (Whisper + Google fallback, default), `whisper`, `google` |
+| `MA_WHISPER_MODEL` | Whisper model: `tiny.en`, `base.en` (default, ~150 MB first-run download), `small.en` |
 | `MA_TTS_RATE` / `MA_TTS_VOICE` | Speech speed / preferred voice name |
 | `MA_BROWSER` | Browser for YouTube/sites: `brave` (default), `chrome`, `edge`, `default` |
 
@@ -196,22 +220,24 @@ Copy `.env.example` to `.env`. Everything is optional:
 `press enter` · `select all` · `copy` · `paste` · `undo` · `save` ·
 `open downloads folder` · `battery percentage` · `wifi status` ·
 `brightness up` · `dark mode on` · `empty recycle bin` ·
-`take note buy milk` · `read my notes`
+`take note buy milk` · `read my notes` · `more details` ·
+`show text` · `hide text` · `expand` · `shrink`
 
 ## Project layout
 
 ```
 ma_galaxy.py        thin launcher (backward compatible)
 ma/
-  brain.py          intent router + fuzzy command correction + confirmations
+  brain.py          intent router + fuzzy correction + confirmations
+  answers.py        short-answer policy (2 paragraphs; detail on request)
   memory.py         SQLite facts / notes / todos / reminders / history
   actions.py        real actions: YouTube playback in Brave, app launching
   desktop.py        Brave tabs, windows/apps, typing, folders, PC features
   skills.py         media, volume, system info, jokes (re-exports actions)
   knowledge.py      Gemini -> DuckDuckGo -> Wikipedia -> honest offline
   calc.py           safe AST calculator + unit conversion
-  voice.py          TTS fallback chain (pyttsx3/SAPI/PowerShell) + STT
-  hud.py            mini orb + summonable arc-reactor HUD (~60 fps)
+  voice.py          TTS fallback chain + faster-whisper/Google STT
+  hud.py            mini orb + compact card, text panel on demand
   presence.py       summon/sleep state machine (wake names, debounce)
   cli.py            --text / --voice / --hud / --voice-test / --doctor
 tests/test_ma.py    headless tests (no Windows/mic/network needed)

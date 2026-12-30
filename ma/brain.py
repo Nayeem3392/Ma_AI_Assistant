@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from . import actions, desktop, knowledge, skills
+from . import actions, answers, desktop, knowledge, skills
 from .calc import CalcError, calculate, convert, format_number
 from .config import Settings
 from .memory import Memory
@@ -34,7 +34,8 @@ COMMAND_WORDS = ["weather", "remind", "reminder", "timer", "calculate", "convert
                  "documents", "pictures", "folder", "window", "restore",
                  "reopen", "closed", "top", "bottom", "read", "page",
                  "find", "bookmark", "private", "incognito", "history",
-                 "select", "cut", "undo", "redo", "save", "take"]
+                 "select", "cut", "undo", "redo", "save", "take", "expand",
+                 "shrink", "details", "text"]
 _SYNONYMS = [
     (r"^(?:please )?(?:launch|start|run) ", "open "),
     (r"^(?:please )?put on ", "play "),
@@ -49,7 +50,9 @@ _SYNONYMS = [
 
 _NEVER_CORRECT = {"that", "this", "with", "from", "please", "thanks", "your",
                   "mine", "what", "when", "where", "tell", "give", "make",
-                  "want", "need", "have", "will", "just", "some", "about"}
+                  "want", "need", "have", "will", "just", "some", "about",
+                  "detail", "more", "show", "hide", "expand", "shrink",
+                  "text", "see", "explain"}
 
 
 def correct_command(text: str) -> str:
@@ -76,8 +79,18 @@ class Reply:
     text: str
     intent: str = "chat"
     exit: bool = False
-    # Presence action for the UI to consume: summon | hide | exit | ""
+    # UI action: summon | hide | exit | stop_speaking | show_text |
+    # hide_text | ""
     action: str = ""
+    # True when the answer belongs in the expandable text panel
+    # (long / list / code / explicitly requested detail).
+    show_text: bool = False
+    # Shorter spoken version when text is long (e.g. help). "" = speak text.
+    speak_text: str = ""
+
+    @property
+    def spoken(self) -> str:
+        return self.speak_text or self.text
 
 
 def parse_duration(text: str) -> float | None:
@@ -155,6 +168,9 @@ HELP = """Here is what I can do — just ask naturally:
 • System: "system info", "take a screenshot"
 • Fun: "tell me a joke", "give me a quote"
 • Knowledge: "who is Alan Turing", "what is photosynthesis", "search for best laptops"
+Answers are short by default (two short paragraphs). Say "more details"
+for a long explanation. Say "show text" to see the answer on screen,
+"hide text" or "shrink" to go back to the compact orb; "expand" also works.
 Presence: call "Ma" or "Jarvis" and I come on screen ("hey jarvis",
 "wake up ma", "ma come here"). Say "sleep", "hide" or "that's all" and I
 shrink back to the mini orb. Say "shutdown assistant" to close me fully."""
@@ -175,6 +191,8 @@ class Assistant:
         self.media_paused = False
         self.last_youtube_title = ""
         self.last_reply_text = ""
+        self.last_topic = ""          # last knowledge question asked
+        self.last_full_answer = ""    # untrimmed answer, for "more details"
 
     # -- scheduler -------------------------------------------------------
     def start_scheduler(self) -> None:
@@ -291,7 +309,11 @@ class Assistant:
         if t in ("shutdown assistant", "exit ma", "exit jarvis"):
             return Reply("Shutting down. Goodbye.", "exit", exit=True, action="exit")
         if t in ("help", "what can you do", "commands", "menu"):
-            return Reply(HELP, "help")
+            return Reply(HELP, "help", action="show_text", show_text=True,
+                         speak_text="Here is what I can do. The full command "
+                                    "list is on screen. Try: play a song, "
+                                    "open an app, weather, reminders, or "
+                                    "ask me a question.")
         if re.fullmatch(r"(hi|hello|hey|yo|good morning|good afternoon|good evening)( ma| jarvis)?", t):
             hour = datetime.now().hour
             greet = ("Good morning" if hour < 12 else
@@ -426,7 +448,13 @@ class Assistant:
         if t in ("volume down", "decrease volume", "quieter"):
             return Reply(skills.set_volume(delta=-10), "volume")
 
-        # knowledge questions
+        # knowledge questions (explicit detail request = lengthy answer)
+        m_detail = re.match(
+            r"(?:explain in detail|tell me more about|more details about|"
+            r"explain fully|detailed explanation of)\s+(.+)$", t)
+        if m_detail:
+            self.last_topic = m_detail.group(1)
+            return self._knowledge(m_detail.group(1), detailed=True)
         if re.match(r"(who|what|where|when|why|how|define|explain|tell me about)\b", t):
             return self._knowledge(original)
 
@@ -708,11 +736,36 @@ class Assistant:
         youtube and play paro song' plays the song instead of explaining
         Paro or claiming YouTube is not an installed app."""
         browser = getattr(self.settings, "browser", "brave")
+        # "I want to see" must be checked before the "i want to" filler
+        # strip below would reduce it to just "see".
+        raw_low = actions.normalize_command_text(original).lower().strip(" .!")
+        if raw_low in ("i want to see", "i want to see the text",
+                       "i want to see it", "i want to see the answer"):
+            return Reply("Here is the text.", "show_text", action="show_text",
+                         show_text=True)
         text = actions.normalize_command_text(original)
         text = re.sub(r"^(?:please\s+|can you\s+|could you\s+|will you\s+|"
                       r"i want to\s+|i wanna\s+)", "", text,
                       flags=re.IGNORECASE)
         low = text.lower().strip(" .!")
+
+        # --- Text panel on demand (compact orb is the default) -------------
+        if low in ("show text", "show the text", "show the answer",
+                   "show answer", "i want to see", "i want to see the text",
+                   "i want to see it", "expand", "expand yourself",
+                   "show yourself bigger", "big screen", "show panel"):
+            return Reply("Here is the text.", "show_text", action="show_text",
+                         show_text=True)
+        if low in ("hide text", "hide the text", "hide the answer",
+                   "shrink", "shrink yourself", "minimize yourself",
+                   "minimise yourself", "small", "be small",
+                   "compact", "hide panel", "close text"):
+            return Reply("Okay, back to compact.", "hide_text",
+                         action="hide_text")
+
+        # --- More details about the last topic ------------------------------
+        if answers.is_more_request(low):
+            return self._more_details()
 
         # --- Stop: context aware -------------------------------------------
         # Speaking -> stop talking. Song playing -> pause the song.
@@ -888,21 +941,38 @@ class Assistant:
         self.start_scheduler()
         return Reply(f"Done. I will remind you {when}: {task}", "reminder")
 
-    def _knowledge(self, question: str) -> Reply:
+    def _knowledge(self, question: str, detailed: bool = False) -> Reply:
         s = self.settings
+        full = None
+        intent = "knowledge"
         if s.gemini_api_key and s.allow_network:
-            answer = knowledge.gemini_answer(
-                s, question, self.memory.recent(), self.memory.all_facts())
-            if answer:
-                return Reply(answer, "gemini")
-        if s.allow_network:
+            prompt = question
+            if detailed and self.last_topic:
+                prompt = (f"Explain in detail: {self.last_topic}. "
+                          f"Your previous short answer was: "
+                          f"{self.last_full_answer or '(none)'} "
+                          "Now give the full, detailed version.")
+            full = knowledge.gemini_answer(
+                s, prompt, self.memory.recent(), self.memory.all_facts(),
+                detailed=detailed)
+            intent = "gemini"
+        if not full and s.allow_network:
             cleaned = re.sub(r"^(who is|what is|where is|when was|why is|how does|"
                              r"define|explain|tell me about)\s+", "",
                              question.lower().strip(" ?"))
-            answer = knowledge.duckduckgo_answer(question) or \
+            full = knowledge.duckduckgo_answer(question) or \
                 knowledge.wikipedia_answer(cleaned)
-            if answer:
-                return Reply(answer, "knowledge")
+            intent = "knowledge"
+        if full:
+            if not detailed:
+                self.last_topic = question
+                self.last_full_answer = full
+                short = answers.shorten_answer(full)
+                return Reply(short, intent,
+                             show_text=answers.looks_like_text_panel(short))
+            self.last_full_answer = full
+            capped = answers.cap_detailed(full)
+            return Reply(capped, intent, action="show_text", show_text=True)
         if s.gemini_api_key:
             return Reply("I could not reach my AI brain or the web just now. "
                          "Check the internet connection and try again.", "offline")
@@ -910,3 +980,17 @@ class Assistant:
             "I do not have an answer for that yet. Add a free GEMINI_API_KEY in the "
             ".env file to unlock full AI chat, or ask me to search the web for it. "
             "Type help to see everything I can already do offline.", "offline")
+
+    def _more_details(self) -> Reply:
+        """Lengthy answer about the last topic — only on explicit request."""
+        if not self.last_topic and not self.last_full_answer:
+            return Reply("Ask me a question first, then say more details "
+                         "and I will explain it fully.", "more_details")
+        # If the stored full answer is already much longer than the short
+        # one we spoke, just give that; otherwise fetch a detailed answer.
+        if len(self.last_full_answer.split()) > answers.MAX_WORDS + 30:
+            capped = answers.cap_detailed(self.last_full_answer)
+            return Reply(capped, "more_details", action="show_text",
+                         show_text=True)
+        return self._knowledge(self.last_topic or self.last_full_answer,
+                               detailed=True)

@@ -1,8 +1,12 @@
 """Jarvis HUD with summon/sleep presence.
 
 Ma lives as a small floating arc-reactor orb (always on top, draggable).
-Call "Ma" or "Jarvis" — or click the orb — and the full HUD animates onto
-the screen, listening. Say "sleep" / "hide" / "that's all" and it shrinks
+Call "Ma" or "Jarvis" — or click the orb — and a COMPACT orb card
+(about 260x300) animates onto the screen, listening. No chat text is
+shown by default: say "show text" / "expand" (or click the expand
+button) for the full panel, "hide text" / "shrink" to go compact again.
+Long/list/code answers expand automatically. Say "sleep" / "hide" /
+"that's all" and it shrinks
 back to the mini orb, where only wake phrases act. "Shutdown assistant"
 closes fully. Right-click the orb for Open / Sleep / Voice / Exit.
 Ctrl+Alt+M toggles summon/sleep while the app has focus (Tkinter cannot
@@ -13,6 +17,7 @@ thread only draws, so it never freezes. One background voice loop only.
 """
 from __future__ import annotations
 
+import json
 import math
 import queue
 import threading
@@ -20,6 +25,7 @@ import time
 import tkinter as tk
 from tkinter import font as tkfont
 
+from . import answers
 from .brain import Assistant
 from .presence import PresenceController
 from .voice import Listener, Speaker, VoiceLoopSupervisor, is_stop_command
@@ -33,7 +39,8 @@ STATE_COLORS = {"idle": "#22d3ee", "listening": "#34d399",
                 "asleep": "#3d5a73"}
 CHIPS = ["What time is it?", "Weather", "Tell me a joke", "System info",
          "Show my todos", "Sleep"]
-HUD_W, HUD_H = 460, 720
+HUD_W, HUD_H = 460, 720          # expanded (text panel) size
+COMPACT_W, COMPACT_H = 260, 300  # default summoned size: orb card only
 MINI = 118
 
 
@@ -41,7 +48,9 @@ class Hud:
     def __init__(self, assistant: Assistant, speaker: Speaker):
         self.assistant = assistant
         self.speaker = speaker
-        self.listener = Listener(language=assistant.settings.stt_language)
+        self.listener = Listener(language=assistant.settings.stt_language,
+                 engine=getattr(assistant.settings, 'stt_engine', 'auto'),
+                 whisper_model=getattr(assistant.settings, 'whisper_model', 'base.en'))
         self.presence = PresenceController(
             awake=bool(getattr(assistant.settings, "start_awake", False)))
         self.voice_on = bool(assistant.settings.voice_enabled)
@@ -54,6 +63,7 @@ class Hud:
         self._no_mic_warned = False
         self._voice_warned = False
         self._exiting = False
+        self.expanded = False  # compact orb card by default
 
         # Mini orb window (the always-present face of Ma).
         self.root = tk.Tk()
@@ -75,11 +85,13 @@ class Hud:
         self.mini_canvas.bind("<ButtonRelease-1>", self._mini_release)
         self.mini_canvas.bind("<Button-3>", self._mini_menu)
 
-        # Full HUD window, hidden until summoned.
+        # Summoned window: compact orb card, hidden until summoned.
+        # Text panel expands only on demand ("show text" / expand button).
         self.hud = tk.Toplevel(self.root)
         self.hud.title("Ma — AI Assistant")
-        self.hud.geometry(f"{HUD_W}x{HUD_H}+{sw - HUD_W - 24}+{max(24, sh - HUD_H - 64)}")
-        self.hud.minsize(380, 560)
+        pos_x, pos_y = self._load_position(sw, sh)
+        self.hud.geometry(f"{COMPACT_W}x{COMPACT_H}+{pos_x}+{pos_y}")
+        self.hud.minsize(COMPACT_W, COMPACT_H)
         self.hud.configure(bg=BG)
         self.hud.protocol("WM_DELETE_WINDOW", lambda: self._sleep())
         self._build()
@@ -113,6 +125,12 @@ class Hud:
         tk.Label(header, text="MA", font=title_font, fg=INK, bg=BG).pack(side="left")
         tk.Label(header, text="  AI ASSISTANT", font=("Segoe UI", 9),
                  fg=MUTED, bg=BG).pack(side="left", pady=(8, 0))
+        self.expand_button = tk.Button(
+            header, text="⤢ Text", command=lambda: self._set_expanded(
+                not self.expanded), bg=PANEL, fg=MUTED,
+            activebackground="#16213f", activeforeground=INK, relief="flat",
+            bd=0, cursor="hand2", font=("Segoe UI", 9), padx=8, pady=4)
+        self.expand_button.pack(side="right", padx=(8, 0))
         tk.Button(header, text="Sleep", command=self._sleep, bg=PANEL, fg=MUTED,
                   activebackground="#16213f", activeforeground=INK, relief="flat",
                   bd=0, cursor="hand2", font=("Segoe UI", 9),
@@ -127,7 +145,7 @@ class Hud:
         header.bind("<ButtonPress-1>", self._drag_start)
         header.bind("<B1-Motion>", self._drag_move)
 
-        self.canvas = tk.Canvas(self.hud, width=HUD_W, height=268, bg=BG,
+        self.canvas = tk.Canvas(self.hud, width=COMPACT_W, height=140, bg=BG,
                                 highlightthickness=0)
         self.canvas.pack(fill="x")
 
@@ -142,7 +160,7 @@ class Hud:
         self.listen_status.pack()
 
         chips = tk.Frame(self.hud, bg=BG)
-        chips.pack(fill="x", padx=14, pady=8)
+        self.chips = chips  # packed only when expanded
         for chip in CHIPS:
             tk.Button(chips, text=chip, command=lambda c=chip: self._submit(c),
                       bg=PANEL, fg=INK, activebackground="#16213f",
@@ -154,13 +172,15 @@ class Hud:
                                   wrap="word", font=("Segoe UI", 11),
                                   padx=14, pady=10, state="disabled",
                                   insertbackground=INK)
-        self.transcript.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        # Transcript exists from the start but stays hidden until the
+        # user asks to see text ("show text" / expand / long answer).
         self.transcript.tag_configure("you", foreground="#7dd3fc", spacing1=8)
         self.transcript.tag_configure("ma", foreground=INK, spacing1=8)
         self.transcript.tag_configure("sys", foreground="#fbbf24", spacing1=8)
 
         bar = tk.Frame(self.hud, bg=BG)
-        bar.pack(fill="x", padx=14, pady=(0, 14))
+        self.bar = bar
+        bar.pack(fill="x", padx=14, pady=(8, 14))
         self.entry = tk.Entry(bar, bg=PANEL, fg=INK, relief="flat",
                               font=("Segoe UI", 12), insertbackground=INK)
         self.entry.pack(side="left", fill="x", expand=True, ipady=9, padx=(0, 8))
@@ -181,6 +201,72 @@ class Hud:
     def _drag_move(self, event: tk.Event) -> None:
         dx, dy = self._drag
         self.hud.geometry(f"+{event.x_root - dx}+{event.y_root - dy}")
+        self._save_position()
+
+    # -- compact <-> expanded (text on demand) ------------------------------
+    def _position_file(self):
+        return self.assistant.settings.data_dir / "hud_position.json"
+
+    def _load_position(self, sw: int, sh: int) -> tuple[int, int]:
+        try:
+            data = json.loads(self._position_file().read_text(encoding="utf-8"))
+            x = max(0, min(int(data["x"]), sw - COMPACT_W))
+            y = max(0, min(int(data["y"]), sh - COMPACT_H))
+            return x, y
+        except Exception:
+            return sw - COMPACT_W - 24, max(24, sh - COMPACT_H - 64)
+
+    def _save_position(self) -> None:
+        try:
+            path = self._position_file()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(
+                {"x": self.hud.winfo_x(), "y": self.hud.winfo_y()}),
+                encoding="utf-8")
+        except Exception:
+            pass
+
+    def _set_expanded(self, expanded: bool, animate: bool = True) -> None:
+        """Compact orb card <-> full text panel, anchored bottom-right."""
+        if expanded == self.expanded and animate:
+            return
+        self.expanded = expanded
+        if expanded:
+            self.chips.pack(fill="x", padx=14, pady=8, before=self.bar)
+            self.transcript.pack(fill="both", expand=True, padx=14,
+                                 pady=(0, 8), before=self.bar)
+            self.canvas.configure(height=268)
+            self.expand_button.configure(text="⤡ Hide")
+            target_w, target_h = HUD_W, HUD_H
+        else:
+            self.chips.pack_forget()
+            self.transcript.pack_forget()
+            self.canvas.configure(height=140)
+            self.expand_button.configure(text="⤢ Text")
+            target_w, target_h = COMPACT_W, COMPACT_H
+        # Anchor the bottom-right corner so it grows up/left, not off-screen.
+        right = self.hud.winfo_x() + self.hud.winfo_width()
+        bottom = self.hud.winfo_y() + self.hud.winfo_height()
+        x = max(0, right - target_w)
+        y = max(0, bottom - target_h)
+        if not animate or self.hud.state() == "withdrawn":
+            self.hud.geometry(f"{target_w}x{target_h}+{x}+{y}")
+            return
+        start_w, start_h = self.hud.winfo_width(), self.hud.winfo_height()
+        steps = 10
+
+        def step(i: int = 0) -> None:
+            frac = (i + 1) / steps
+            ease = 1 - (1 - frac) ** 3
+            w = int(start_w + (target_w - start_w) * ease)
+            h = int(start_h + (target_h - start_h) * ease)
+            self.hud.geometry(f"{w}x{h}+{max(0, right - w)}+{max(0, bottom - h)}")
+            if i + 1 < steps:
+                self.root.after(16, step, i + 1)
+            else:
+                self._save_position()
+
+        step()
 
     # -- mini orb interaction -------------------------------------------------
     def _mini_press(self, event: tk.Event) -> None:
@@ -246,6 +332,8 @@ class Hud:
         self.presence.summon()
         if self._animating:
             return
+        if self.expanded:  # every summon starts compact; text on demand
+            self._set_expanded(False, animate=False)
         self._set_state("listening" if self._voice_active() else "idle")
         self.hud.deiconify()
         self.hud.lift()
@@ -265,6 +353,7 @@ class Hud:
                             "typing work fully meanwhile.")
 
     def _sleep(self) -> None:
+        self._save_position()
         self.presence.sleep()
         self._set_state("asleep")
         if self.hud.state() != "withdrawn":
@@ -274,14 +363,16 @@ class Hud:
         """Smooth fade + slight scale-up (Tkinter-feasible approximation)."""
         self._animating = True
         x, y = self.hud.winfo_x(), self.hud.winfo_y()
+        target_w = HUD_W if self.expanded else COMPACT_W
+        target_h = HUD_H if self.expanded else COMPACT_H
         steps = 10
 
         def step(i: int = 0) -> None:
             frac = (i + 1) / steps
             ease = 1 - (1 - frac) ** 3
-            w = int(HUD_W * (0.92 + 0.08 * ease))
-            h = int(HUD_H * (0.92 + 0.08 * ease))
-            self.hud.geometry(f"{w}x{h}+{x + (HUD_W - w) // 2}+{y + (HUD_H - h) // 2}")
+            w = int(target_w * (0.92 + 0.08 * ease))
+            h = int(target_h * (0.92 + 0.08 * ease))
+            self.hud.geometry(f"{w}x{h}+{x + (target_w - w) // 2}+{y + (target_h - h) // 2}")
             try:
                 self.hud.attributes("-alpha", ease)
             except tk.TclError:
@@ -289,7 +380,7 @@ class Hud:
             if i + 1 < steps:
                 self.root.after(16, step, i + 1)
             else:
-                self.hud.geometry(f"{HUD_W}x{HUD_H}+{x}+{y}")
+                self.hud.geometry(f"{target_w}x{target_h}+{x}+{y}")
                 self._animating = False
 
         step()
@@ -391,7 +482,9 @@ class Hud:
         self._draw_orb(self.mini_canvas, MINI / 2, MINI / 2, 0.42)
         if self.hud.state() != "withdrawn":
             w = max(self.canvas.winfo_width(), 200)
-            self._draw_orb(self.canvas, w / 2, 125, 1.0)
+            h = max(self.canvas.winfo_height(), 100)
+            self._draw_orb(self.canvas, w / 2, h / 2,
+                           1.0 if self.expanded else 0.52)
         self.root.after(16, self._tick)  # ~60 fps
 
     def _draw_orb(self, c: tk.Canvas, cx: float, cy: float, scale: float) -> None:
@@ -537,7 +630,7 @@ class Hud:
         if reply.action == "stop_speaking":
             self.speaker.interrupt()
         elif reply.action != "hide":
-            self.speaker.say(reply.text)
+            self.speaker.say(reply.spoken)
         else:
             self.speaker.say("Going to sleep.")
         if reply.exit:
@@ -583,6 +676,11 @@ class Hud:
                 kind, payload, action = self._events.get_nowait()
                 if kind == "reply":
                     self._say("Ma", payload)
+                    if action == "show_text" or \
+                            answers.looks_like_text_panel(payload):
+                        self._set_expanded(True)
+                    elif action == "hide_text":
+                        self._set_expanded(False)
                     if action == "hide":
                         self.root.after(900, self._sleep)
                     elif action == "summon":

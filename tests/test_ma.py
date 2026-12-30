@@ -1038,6 +1038,7 @@ def _fake_listener(recognize, **kw):
             return b"audio"
         def recognize_google(self, audio, language="en-IN"):
             return recognize()
+    kw.setdefault("engine", "google")  # deterministic: no model load
     return Listener(sr_module=_FakeSR, microphone_factory=_FakeMic,
                     recognizer_factory=Rec, sleep=lambda _s: None,
                     log=lambda _m: None, **kw)
@@ -1596,3 +1597,236 @@ def test_window_and_new_tab_search_phrases(ma, monkeypatch):
     # Notes: take note / read my notes.
     ma.handle("take note buy milk")
     assert "buy milk" in ma.handle("read my notes").text
+
+
+# -- Short answers by default, detail only on request ------------------------
+from ma import answers, knowledge as knowledge_mod
+
+
+def test_shorten_answer_two_paragraphs_max_90_words():
+    long_text = "\n\n".join(
+        " ".join(f"Sentence {p}-{i} has several useful words here."
+                 for i in range(8)) for p in range(5))
+    short = answers.shorten_answer(long_text)
+    assert len(short.split()) <= 90
+    assert len([p for p in short.split("\n\n") if p.strip()]) <= 2
+    assert answers.shorten_answer("One line.") == "One line."
+
+
+@pytest.mark.parametrize("phrase", [
+    "more", "more details", "tell me more", "explain in detail",
+    "give me more details", "please tell me more", "jarvis more details"])
+def test_more_request_phrases(phrase):
+    assert answers.is_more_request(phrase)
+
+
+@pytest.mark.parametrize("phrase", [
+    "what is photosynthesis", "play more songs", "more volume",
+    "tell me a joke"])
+def test_not_more_request_phrases(phrase):
+    assert not answers.is_more_request(phrase)
+
+
+def _online_ma(tmp_path):
+    settings = Settings(allow_network=True, data_dir=tmp_path, city="")
+    return Assistant(settings, Memory(tmp_path / "online.sqlite3"))
+
+
+def test_knowledge_answer_short_then_more_details_long(tmp_path, monkeypatch):
+    long_answer = " ".join(
+        f"Photosynthesis fact number {i} explains how plants convert "
+        f"sunlight water and air into energy and oxygen." for i in range(30))
+    monkeypatch.setattr(knowledge_mod, "duckduckgo_answer",
+                        lambda q: long_answer)
+    monkeypatch.setattr(knowledge_mod, "wikipedia_answer", lambda q: None)
+    assistant = _online_ma(tmp_path)
+    reply = assistant.handle("what is photosynthesis")
+    assert len(reply.text.split()) <= 90
+    assert assistant.last_topic == "what is photosynthesis"
+    detailed = assistant.handle("more details")
+    assert len(detailed.text.split()) > 90
+    assert detailed.show_text is True and detailed.action == "show_text"
+
+
+def test_more_details_without_topic_asks_first(ma):
+    assert "Ask me a question first" in ma.handle("more details").text
+
+
+def test_gemini_prompt_short_by_default_detailed_on_request(
+        tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_gemini(settings, prompt, history, facts, detailed=False):
+        seen["detailed"] = detailed
+        if not detailed:
+            return "Gravity pulls objects toward each other."
+        return " ".join("Detailed sentence with useful content here."
+                        for _ in range(40))
+
+    monkeypatch.setattr(knowledge_mod, "gemini_answer", fake_gemini)
+    settings = Settings(allow_network=True, data_dir=tmp_path,
+                        gemini_api_key="test-key")
+    assistant = Assistant(settings, Memory(tmp_path / "g.sqlite3"))
+    reply = assistant.handle("what is gravity")
+    assert seen["detailed"] is False
+    assert len(reply.text.split()) <= 90
+    assistant.handle("explain in detail")
+    assert seen["detailed"] is True
+
+
+def test_help_speaks_short_shows_text(ma):
+    reply = ma.handle("help")
+    assert reply.show_text is True
+    assert len(reply.spoken.split()) < 40
+    assert len(reply.text) > len(reply.spoken)
+
+
+# -- Compact HUD routing: show/hide text --------------------------------------
+@pytest.mark.parametrize("phrase", [
+    "show text", "show the answer", "i want to see", "expand",
+    "jarvis show text"])
+def test_show_text_routing(ma, phrase):
+    reply = ma.handle(phrase)
+    assert reply.action == "show_text" and reply.show_text is True
+
+
+@pytest.mark.parametrize("phrase", [
+    "hide text", "shrink", "minimize yourself", "hide the answer"])
+def test_hide_text_routing(ma, phrase):
+    reply = ma.handle(phrase)
+    assert reply.action == "hide_text"
+
+
+def test_looks_like_text_panel():
+    assert answers.looks_like_text_panel("```python\nprint(1)\n```")
+    assert answers.looks_like_text_panel("- a\n- b\n- c")
+    assert answers.looks_like_text_panel("word " * 150)
+    assert not answers.looks_like_text_panel("Playing Paro on YouTube.")
+
+
+# -- faster-whisper listening: selection, prompt, fallback --------------------
+class _FakeAudio:
+    def get_raw_data(self, convert_rate=16000, convert_width=2):
+        import struct
+        return struct.pack("<1600h", *([1000] * 1600))
+
+
+class _FakeSegment:
+    def __init__(self, text):
+        self.text = text
+
+
+def _whisper_listener(transcribe, engine="auto", google_text="google heard"):
+    class Rec:
+        dynamic_energy_threshold = False
+        energy_threshold = 300
+        pause_threshold = 0.6
+        non_speaking_duration = 0.35
+        def adjust_for_ambient_noise(self, source, duration=0.5):
+            pass
+        def listen(self, source, timeout=None, phrase_time_limit=None):
+            return _FakeAudio()
+        def recognize_google(self, audio, language="en-IN"):
+            return google_text
+
+    class FakeModel:
+        def transcribe(self, samples, **kwargs):
+            return transcribe(samples, kwargs)
+
+    return Listener(sr_module=_FakeSR, microphone_factory=_FakeMic,
+                    recognizer_factory=Rec, sleep=lambda _s: None,
+                    log=lambda _m: None, engine=engine,
+                    whisper_model="base.en",
+                    whisper_factory=lambda name: FakeModel())
+
+
+def _wait_whisper(listener):
+    for _ in range(100):
+        if listener.whisper_ready or listener._whisper_state == "failed":
+            return
+        time.sleep(0.02)
+    raise AssertionError("whisper load never finished")
+
+
+def test_whisper_primary_with_command_prompt_and_beam():
+    seen = {}
+
+    def transcribe(samples, kwargs):
+        seen.update(kwargs)
+        seen["samples"] = len(samples)
+        return [_FakeSegment("open YouTube and play Paro song")], object()
+
+    listener = _whisper_listener(transcribe)
+    _wait_whisper(listener)
+    assert listener.listen(retry=False) == "open YouTube and play Paro song"
+    assert listener.backend == "whisper:base.en"
+    assert seen["beam_size"] == 5 and seen["vad_filter"] is True
+    assert seen["language"] == "en"
+    assert "Jarvis" in seen["initial_prompt"]
+    assert "WhatsApp" in seen["initial_prompt"]
+    assert seen["samples"] == 1600
+
+
+def test_whisper_stop_chunk_uses_fast_beam():
+    seen = {}
+
+    def transcribe(samples, kwargs):
+        seen.update(kwargs)
+        return [_FakeSegment("stop")], object()
+
+    listener = _whisper_listener(transcribe)
+    _wait_whisper(listener)
+    assert listener.listen(timeout=2.0, phrase_limit=2.5,
+                           retry=False) == "stop"
+    assert seen["beam_size"] == 3
+
+
+def test_whisper_failure_falls_back_to_google():
+    def transcribe(samples, kwargs):
+        raise RuntimeError("model exploded")
+
+    listener = _whisper_listener(transcribe, google_text="weather")
+    _wait_whisper(listener)
+    assert listener.listen(retry=False) == "weather"
+    assert listener.backend == "google"
+
+
+def test_whisper_load_failure_falls_back_to_google():
+    class Rec:
+        dynamic_energy_threshold = False
+        energy_threshold = 300
+        pause_threshold = 0.6
+        non_speaking_duration = 0.35
+        def adjust_for_ambient_noise(self, source, duration=0.5):
+            pass
+        def listen(self, source, timeout=None, phrase_time_limit=None):
+            return _FakeAudio()
+        def recognize_google(self, audio, language="en-IN"):
+            return "hello ma"
+
+    def bad_factory(name):
+        raise ImportError("faster-whisper missing")
+
+    listener = Listener(sr_module=_FakeSR, microphone_factory=_FakeMic,
+                        recognizer_factory=Rec, sleep=lambda _s: None,
+                        log=lambda _m: None, engine="auto",
+                        whisper_factory=bad_factory)
+    _wait_whisper(listener)
+    assert listener._whisper_state == "failed"
+    assert listener.listen(retry=False) == "hello ma"
+    assert listener.backend == "google"
+
+
+def test_google_engine_never_loads_whisper():
+    listener = _fake_listener(lambda: "stop", engine="google")
+    assert listener._whisper_state == "off"
+    assert listener.listen(retry=False) == "stop"
+    assert listener.backend == "google"
+
+
+def test_stt_config_from_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("MA_STT", "whisper")
+    monkeypatch.setenv("MA_WHISPER_MODEL", "small.en")
+    settings = Settings.from_env(root=tmp_path)
+    assert settings.stt_engine == "whisper"
+    assert settings.whisper_model == "small.en"

@@ -20,7 +20,8 @@ def _get_json(url: str, timeout: float = 6.0) -> dict | None:
 
 
 def gemini_answer(settings: Settings, prompt: str,
-                  history: list[tuple[str, str]], facts: list[tuple[str, str]]) -> str | None:
+                  history: list[tuple[str, str]], facts: list[tuple[str, str]],
+                  detailed: bool = False) -> str | None:
     if not settings.gemini_api_key:
         return None
     try:
@@ -31,9 +32,17 @@ def gemini_answer(settings: Settings, prompt: str,
         client = genai.Client(api_key=settings.gemini_api_key)
         fact_text = "; ".join(f"{k}: {v}" for k, v in facts[:20]) or "none"
         convo = "\n".join(f"{r}: {t}" for r, t in history[-8:])
+        length_rule = (
+            "Give a detailed answer: several paragraphs, clear structure, "
+            "examples where useful. The user explicitly asked for detail."
+            if detailed else
+            "Keep the answer SHORT: at most two short paragraphs, about "
+            "40-90 words total, because it will be read aloud. No lists, "
+            "no headings. The user can say 'more details' for a long answer.")
         system = (
             f"You are {settings.name}, a sharp, warm Jarvis-like personal assistant. "
             "Answer in English, concise and helpful. Never invent personal facts. "
+            f"{length_rule} "
             f"Known facts about the user: {fact_text}.")
         resp = client.models.generate_content(
             model=settings.gemini_model,

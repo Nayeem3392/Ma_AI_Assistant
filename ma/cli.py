@@ -40,14 +40,16 @@ def run_text(assistant: Assistant, speaker: Speaker) -> int:
         if reply.action == "stop_speaking":
             speaker.interrupt()
         else:
-            speaker.say(reply.text)
+            speaker.say(reply.spoken)
         if reply.exit:
             speaker.wait_idle(timeout=15)
             return 0
 
 
 def run_voice(assistant: Assistant, speaker: Speaker) -> int:
-    listener = Listener(language=assistant.settings.stt_language)
+    listener = Listener(language=assistant.settings.stt_language,
+                     engine=getattr(assistant.settings, 'stt_engine', 'auto'),
+                     whisper_model=getattr(assistant.settings, 'whisper_model', 'base.en'))
     if not listener.available:
         print("Voice input needs: pip install -r requirements-voice.txt")
         print("Falling back to text mode.\n")
@@ -101,7 +103,7 @@ def run_voice(assistant: Assistant, speaker: Speaker) -> int:
         if reply.action == "stop_speaking":
             speaker.interrupt()
         else:
-            speaker.say(reply.text)
+            speaker.say(reply.spoken)
         if reply.action == "hide":
             presence.sleep()
         if reply.exit:
@@ -171,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
         reply = assistant.handle(" ".join(args.command))
         print(reply.text)
         if reply.action != "stop_speaking":
-            speaker.say(reply.text)
+            speaker.say(reply.spoken)
         speaker.wait_idle(timeout=30)  # do not exit before Ma finishes speaking
         return 0
     if args.hud:

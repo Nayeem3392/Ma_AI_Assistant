@@ -20,8 +20,11 @@ the HUD/CLI can show "Voice: on (SAPI)" or "Voice: OFF — ..." instead of
 dropping speech on the floor. ``say()`` queues even before the engine is
 ready, so an early greeting is never lost.
 
-Listener: SpeechRecognition with cached ambient calibration, dynamic energy
-threshold, en-IN by default, one automatic re-ask on a miss.
+Listener: faster-whisper (CTranslate2, CPU int8, base.en by default)
+for accurate local recognition, lazy-loaded in the background so startup
+is never blocked; Google SpeechRecognition is the fallback while the
+model loads or if Whisper is unavailable. MA_STT=auto|whisper|google,
+MA_WHISPER_MODEL=tiny.en|base.en|small.en.
 Both optional — text mode always works. Install: requirements-voice.txt
 Diagnose with: python -m ma --voice-test   (or --doctor)
 """
@@ -438,6 +441,18 @@ def doctor_lines(settings, factories=None) -> list[str]:
         except Exception as exc:
             lines.append(f"Microphone: PROBLEM ({exc}) — check PyAudio / mic permission")
         lines.append(f"Speech recognition: ok (language {settings.stt_language})")
+        engine = getattr(settings, "stt_engine", "auto")
+        model = getattr(settings, "whisper_model", "base.en")
+        try:
+            import faster_whisper  # noqa: F401
+            lines.append(f"Listening model: faster-whisper {model} "
+                         f"(CPU int8, MA_STT={engine}; first run downloads "
+                         "the model, about 150 MB for base.en)")
+        except ImportError:
+            lines.append("Listening model: Google fallback only "
+                         "(faster-whisper missing — pip install "
+                         "-r requirements-windows.txt for accurate "
+                         "local listening)")
     except ImportError:
         lines.append("Microphone / speech recognition: MISSING "
                      "(pip install -r requirements-voice.txt)")
@@ -820,6 +835,47 @@ def is_stop_command(transcript: str, spoken_text: str = "",
 
 
 
+WHISPER_PROMPT = (
+    "Ma, Jarvis, hey Ma, hey Jarvis, wake up, sleep, stop, pause, mute, "
+    "unmute, next song, open YouTube and play Paro song, open Brave, "
+    "open WhatsApp, open Spotify, open VS Code, remove tab, new tab, "
+    "close tab, weather, remind me, tell me a joke, more details, "
+    "show text, hide text, volume up, volume down, screenshot, "
+    "battery percentage, dark mode, Nayeem."
+)
+
+
+def whisper_language(stt_language: str) -> str:
+    """en-IN -> en (Whisper language code); empty means auto-detect."""
+    code = (stt_language or "").split("-")[0].strip().lower()
+    return code or "en"
+
+
+def audio_to_float32(audio) -> list[float]:
+    """SpeechRecognition AudioData -> mono 16 kHz float32 samples."""
+    raw = audio.get_raw_data(convert_rate=16000, convert_width=2)
+    try:
+        import numpy as np
+        return (np.frombuffer(raw, dtype=np.int16).astype(np.float32)
+                / 32768.0)
+    except ImportError:
+        from array import array
+        samples = array("h")
+        samples.frombytes(raw[: len(raw) - (len(raw) % 2)])
+        return [value / 32768.0 for value in samples]
+
+
+def load_whisper_model(model_name: str):
+    """Load faster-whisper on CPU int8 (tuned for i7 / 16 GB / no GPU).
+
+    First use downloads the model (~150 MB for base.en) into the local
+    Hugging Face cache; later starts load from disk.
+    """
+    from faster_whisper import WhisperModel
+    return WhisperModel(model_name, device="cpu", compute_type="int8",
+                        cpu_threads=max(2, min(8, (os.cpu_count() or 4) - 2)))
+
+
 class Listener:
     """Speech recognition built to run for hours without dying.
 
@@ -845,8 +901,20 @@ class Listener:
     def __init__(self, language: str = "en-IN", sr_module=None,
                  microphone_factory=None, recognizer_factory=None,
                  clock=time.monotonic, sleep=time.sleep, log=None,
-                 recognition_timeout: float = 8.0):
+                 recognition_timeout: float = 8.0,
+                 engine: str = "auto", whisper_model: str = "base.en",
+                 whisper_factory=None, status_callback=None):
         self.language = language or "en-IN"
+        self.engine = (engine or "auto").lower()
+        if self.engine not in ("auto", "whisper", "google"):
+            self.engine = "auto"
+        self.whisper_model_name = whisper_model or "base.en"
+        self._whisper_factory = whisper_factory
+        self._status_callback = status_callback
+        self._whisper = None
+        self._whisper_state = "off"  # off|loading|ready|failed
+        self._whisper_error: str | None = None
+        self.backend = "google"      # backend that last transcribed
         self.available = False
         self.error: str | None = None
         self.status = "Listening: starting…"
@@ -878,6 +946,8 @@ class Listener:
         except Exception as exc:  # never die in the constructor
             self.error = f"recogniser failed to start: {exc}"
             self.status = f"Listening: OFF ({self.error})"
+        if self.available and self.engine in ("auto", "whisper"):
+            self._start_whisper_load()  # background: startup never blocks
 
     # -- internals ---------------------------------------------------------
     def _new_recognizer(self):
@@ -905,6 +975,60 @@ class Listener:
         self.heartbeat_at = self._clock()
         if status:
             self.status = status
+            if self._status_callback:
+                try:
+                    self._status_callback(status)
+                except Exception:
+                    pass
+
+    # -- faster-whisper (primary STT, lazy background load) ----------------
+    def _start_whisper_load(self) -> None:
+        if self._whisper_state in ("loading", "ready"):
+            return
+        self._whisper_state = "loading"
+        self._beat(f"Listening… (loading Whisper {self.whisper_model_name}; "
+                   "first run downloads the model, Google meanwhile)")
+
+        def load() -> None:
+            try:
+                factory = self._whisper_factory or load_whisper_model
+                self._whisper = factory(self.whisper_model_name)
+                self._whisper_state = "ready"
+                self._log(f"[Ma listening] Whisper {self.whisper_model_name} "
+                          "ready (CPU int8)")
+                self._beat(f"Listening… (Whisper {self.whisper_model_name})")
+            except Exception as exc:
+                self._whisper = None
+                self._whisper_state = "failed"
+                self._whisper_error = f"{type(exc).__name__}: {exc}"
+                self._log(f"[Ma listening] Whisper unavailable "
+                          f"({self._whisper_error}) — using Google "
+                          "speech recognition")
+                self._beat("Listening… (Google)")
+
+        threading.Thread(target=load, name="ma-whisper-load",
+                         daemon=True).start()
+
+    @property
+    def whisper_ready(self) -> bool:
+        return self._whisper_state == "ready" and self._whisper is not None
+
+    def _transcribe_whisper(self, audio, phrase_limit: float) -> str | None:
+        samples = audio_to_float32(audio)
+        # Short stop-word chunks get a smaller beam for a fast response;
+        # normal commands get full beam search for accuracy.
+        beam = 3 if phrase_limit <= 3.0 else 5
+        segments, _info = self._whisper.transcribe(
+            samples,
+            language=whisper_language(self.language),
+            beam_size=beam,
+            vad_filter=True,
+            initial_prompt=WHISPER_PROMPT,
+            condition_on_previous_text=False,
+            temperature=0.0,
+        )
+        text = " ".join(segment.text.strip() for segment in segments).strip()
+        return text or None
 
     def _calibrate(self, source, force: bool = False) -> None:
         if not force and self._clock() - self._calibrated_at < self.CALIBRATION_TTL:
@@ -924,15 +1048,30 @@ class Listener:
             pass
         self._calibrated_at = self._clock()
 
-    def _recognize(self, audio) -> str | None:
-        """Recognise with a hard timeout; a hung network call is abandoned
-        (daemon thread) instead of blocking the voice loop for minutes."""
+    def _recognize(self, audio, phrase_limit: float = 14.0) -> str | None:
+        """Recognise with a hard timeout; a hung call is abandoned
+        (daemon thread) instead of blocking the voice loop for minutes.
+
+        Backend order (MA_STT): auto/whisper -> faster-whisper when the
+        model is ready, Google while it loads or if Whisper fails;
+        google -> Google only.
+        """
         outcome: dict = {}
 
         def target() -> None:
+            if self.engine in ("auto", "whisper") and self.whisper_ready:
+                try:
+                    outcome["text"] = self._transcribe_whisper(
+                        audio, phrase_limit)
+                    outcome["backend"] = f"whisper:{self.whisper_model_name}"
+                    return
+                except BaseException as exc:
+                    self._log(f"[Ma listening] Whisper failed ({exc}) — "
+                              "falling back to Google for this phrase")
             try:
                 outcome["text"] = self._recognizer.recognize_google(
                     audio, language=self.language)
+                outcome["backend"] = "google"
             except BaseException as exc:  # reported, never propagated raw
                 outcome["error"] = exc
 
@@ -946,6 +1085,7 @@ class Listener:
                 f"{self._recognition_timeout:.0f}s")
         if "error" in outcome:
             raise outcome["error"]
+        self.backend = outcome.get("backend", "google")
         text = (outcome.get("text") or "").strip()
         return text or None
 
@@ -967,7 +1107,7 @@ class Listener:
             audio = self._recognizer.listen(
                 source, timeout=timeout, phrase_time_limit=phrase_limit)
         self._beat("Listening… (understanding)")
-        text = self._recognize(audio)
+        text = self._recognize(audio, phrase_limit)
         self._beat("Listening…")
         return text
 
