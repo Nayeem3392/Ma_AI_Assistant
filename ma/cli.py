@@ -3,15 +3,17 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 
-from .brain import Assistant, strip_wake
+from .brain import Assistant
+from .presence import PresenceController
 from .config import Settings
 from .voice import Listener, Speaker
 
 BANNER = """
 ╔══════════════════════════════════════╗
 ║   MA  ·  your personal AI assistant  ║
-║   type "help" · say "hey ma" · bye   ║
+║  call "Ma"/"Jarvis" · "sleep" hides  ║
 ╚══════════════════════════════════════╝"""
 
 
@@ -41,30 +43,46 @@ def run_voice(assistant: Assistant, speaker: Speaker) -> int:
         print("Falling back to text mode.\n")
         return run_text(assistant, speaker)
     print(BANNER)
-    print('Listening… say "hey ma" then your command. Ctrl+C to stop.')
+    print('Asleep. Say "Ma" or "Jarvis" to wake me, then your command.')
+    print('Say "sleep" to hide me, "shutdown assistant" to close. Ctrl+C stops.')
     assistant.on_reminder = lambda msg: (print(f"\n⏰ {msg}"), speaker.say(msg))
     assistant.start_scheduler()
-    awake = False
+    presence = PresenceController(awake=False)
     while True:
         try:
-            heard = listener.listen()
+            if speaker.is_speaking:
+                time.sleep(0.15)
+                continue
+            heard = listener.listen(timeout=5.0, retry=False)
         except KeyboardInterrupt:
             print("\nGoodbye.")
             return 0
         if not heard:
             continue
+        decision = presence.feed(heard, source="voice")
+        if decision.action == "ignore":
+            continue  # asleep: only wake phrases act
         print(f"\nHeard: {heard}")
-        _, woke = strip_wake(heard)
-        if woke:
-            awake = True
-        elif not awake:
-            continue  # ignore background talk until the wake phrase
-        reply = assistant.handle(heard)
+        if decision.action == "exit":
+            print("Ma: Shutting down. Goodbye.")
+            speaker.say("Shutting down. Goodbye.")
+            return 0
+        if decision.action == "hide":
+            print("Ma: Going to sleep. Call Ma or Jarvis when you need me.")
+            speaker.say("Going to sleep.")
+            continue
+        if decision.action == "summon" and not decision.command:
+            print("Ma: Yes? I am listening.")
+            speaker.say("Yes? I am listening.")
+            continue
+        command = decision.command or heard
+        reply = assistant.handle(command)
         print(f"Ma: {reply.text}")
         speaker.say(reply.text)
+        if reply.action == "hide":
+            presence.sleep()
         if reply.exit:
             return 0
-
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ma", description="Ma AI Assistant")

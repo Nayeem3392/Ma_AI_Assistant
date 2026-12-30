@@ -1,8 +1,15 @@
-"""Jarvis HUD: dark glass window, animated arc-reactor orb, chat, quick chips.
+"""Jarvis HUD with summon/sleep presence.
 
-States drive the orb: idle (cyan, slow pulse), listening (green, fast rings),
-thinking (violet spin), speaking (amber waves). All brain/voice work runs on
-worker threads; the UI thread only draws, so it never freezes.
+Ma lives as a small floating arc-reactor orb (always on top, draggable).
+Call "Ma" or "Jarvis" — or click the orb — and the full HUD animates onto
+the screen, listening. Say "sleep" / "hide" / "that's all" and it shrinks
+back to the mini orb, where only wake phrases act. "Shutdown assistant"
+closes fully. Right-click the orb for Open / Sleep / Voice / Exit.
+Ctrl+Alt+M toggles summon/sleep while the app has focus (Tkinter cannot
+register a true system-wide hotkey without extra dependencies).
+
+All brain/voice work runs on worker threads with an event queue; the UI
+thread only draws, so it never freezes. One background voice loop only.
 """
 from __future__ import annotations
 
@@ -14,6 +21,7 @@ import tkinter as tk
 from tkinter import font as tkfont
 
 from .brain import Assistant
+from .presence import PresenceController
 from .voice import Listener, Speaker
 
 BG = "#05070f"
@@ -21,9 +29,12 @@ PANEL = "#0b1020"
 INK = "#e8f4ff"
 MUTED = "#7d93b2"
 STATE_COLORS = {"idle": "#22d3ee", "listening": "#34d399",
-                "thinking": "#a78bfa", "speaking": "#fbbf24"}
+                "thinking": "#a78bfa", "speaking": "#fbbf24",
+                "asleep": "#3d5a73"}
 CHIPS = ["What time is it?", "Weather", "Tell me a joke", "System info",
-         "Show my todos", "Help"]
+         "Show my todos", "Sleep"]
+HUD_W, HUD_H = 460, 720
+MINI = 118
 
 
 class Hud:
@@ -31,53 +42,94 @@ class Hud:
         self.assistant = assistant
         self.speaker = speaker
         self.listener = Listener(language=assistant.settings.stt_language)
-        self.state = "idle"
-        self._events: queue.Queue[tuple[str, str]] = queue.Queue()
+        self.presence = PresenceController(
+            awake=bool(getattr(assistant.settings, "start_awake", False)))
+        self.voice_on = bool(assistant.settings.voice_enabled)
+        self.state = "idle" if self.presence.awake else "asleep"
+        self._events: queue.Queue[tuple[str, str, str]] = queue.Queue()
         self._start = time.time()
+        self._animating = False
+        self._voice_stop = threading.Event()
+        self._voice_thread: threading.Thread | None = None
+        self._no_mic_warned = False
+        self._exiting = False
 
+        # Mini orb window (the always-present face of Ma).
         self.root = tk.Tk()
-        self.root.title("Ma — AI Assistant")
-        self.root.geometry("460x720")
-        self.root.minsize(380, 560)
+        self.root.title("Ma")
+        self.root.overrideredirect(True)
+        self.root.attributes("-topmost", True)
         self.root.configure(bg=BG)
+        try:
+            self.root.wm_attributes("-transparentcolor", BG)
+        except tk.TclError:
+            pass  # non-Windows: dark square behind the orb
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        self.root.geometry(f"{MINI}x{MINI}+{sw - MINI - 24}+{sh - MINI - 64}")
+        self.mini_canvas = tk.Canvas(self.root, width=MINI, height=MINI, bg=BG,
+                                     highlightthickness=0, cursor="hand2")
+        self.mini_canvas.pack()
+        self.mini_canvas.bind("<ButtonPress-1>", self._mini_press)
+        self.mini_canvas.bind("<B1-Motion>", self._mini_drag)
+        self.mini_canvas.bind("<ButtonRelease-1>", self._mini_release)
+        self.mini_canvas.bind("<Button-3>", self._mini_menu)
+
+        # Full HUD window, hidden until summoned.
+        self.hud = tk.Toplevel(self.root)
+        self.hud.title("Ma — AI Assistant")
+        self.hud.geometry(f"{HUD_W}x{HUD_H}+{sw - HUD_W - 24}+{max(24, sh - HUD_H - 64)}")
+        self.hud.minsize(380, 560)
+        self.hud.configure(bg=BG)
+        self.hud.protocol("WM_DELETE_WINDOW", lambda: self._sleep())
         self._build()
-        self.assistant.on_reminder = lambda msg: self._events.put(("reminder", msg))
+        if not self.presence.awake:
+            self.hud.withdraw()
+
+        self.assistant.on_reminder = lambda msg: self._events.put(("reminder", msg, ""))
         self.assistant.start_scheduler()
         self.speaker.on_speaking = lambda on: self._events.put(
-            ("state", "speaking" if on else "idle"))
-        self._say("Ma", "Online and ready. Type below, tap a chip, or press the mic "
-                        "and say hey ma.")
+            ("state", "speaking" if on else "", ""))
+        # Ctrl+Alt+M toggles presence while the app has focus.
+        for window in (self.root, self.hud):
+            window.bind_all("<Control-Alt-m>", lambda _e: self._toggle())
+            window.bind_all("<Control-Alt-M>", lambda _e: self._toggle())
+        self._say("Ma", "Online. Call Ma or Jarvis, click the orb, or type below. "
+                        "Say sleep to hide me.")
         self.root.after(16, self._tick)
         self.root.after(60, self._poll)
+        self._start_voice_loop()
 
     # -- layout ------------------------------------------------------------
     def _build(self) -> None:
-        header = tk.Frame(self.root, bg=BG)
+        header = tk.Frame(self.hud, bg=BG)
         header.pack(fill="x", padx=16, pady=(12, 0))
         title_font = tkfont.Font(family="Segoe UI", size=20, weight="bold")
         tk.Label(header, text="MA", font=title_font, fg=INK, bg=BG).pack(side="left")
         tk.Label(header, text="  AI ASSISTANT", font=("Segoe UI", 9),
                  fg=MUTED, bg=BG).pack(side="left", pady=(8, 0))
-        self.topmost = tk.BooleanVar(value=False)
+        tk.Button(header, text="Sleep", command=self._sleep, bg=PANEL, fg=MUTED,
+                  activebackground="#16213f", activeforeground=INK, relief="flat",
+                  bd=0, cursor="hand2", font=("Segoe UI", 9),
+                  padx=10, pady=4).pack(side="right", padx=(8, 0))
+        self.topmost = tk.BooleanVar(value=True)
         tk.Checkbutton(header, text="On top", variable=self.topmost, fg=MUTED,
                        bg=BG, selectcolor=PANEL, activebackground=BG,
                        activeforeground=INK, font=("Segoe UI", 9),
-                       command=lambda: self.root.attributes(
+                       command=lambda: self.hud.attributes(
                            "-topmost", self.topmost.get())).pack(side="right")
-        # Drag the window by its header.
-        for widget in (header,):
-            widget.bind("<ButtonPress-1>", self._drag_start)
-            widget.bind("<B1-Motion>", self._drag_move)
+        self.hud.attributes("-topmost", True)
+        header.bind("<ButtonPress-1>", self._drag_start)
+        header.bind("<B1-Motion>", self._drag_move)
 
-        self.canvas = tk.Canvas(self.root, width=460, height=268, bg=BG,
+        self.canvas = tk.Canvas(self.hud, width=HUD_W, height=268, bg=BG,
                                 highlightthickness=0)
         self.canvas.pack(fill="x")
 
-        self.status = tk.Label(self.root, text="● IDLE — ready", fg=MUTED, bg=BG,
+        self.status = tk.Label(self.hud, text="● IDLE — ready", fg=MUTED, bg=BG,
                                font=("Segoe UI", 9, "bold"))
         self.status.pack()
 
-        chips = tk.Frame(self.root, bg=BG)
+        chips = tk.Frame(self.hud, bg=BG)
         chips.pack(fill="x", padx=14, pady=8)
         for chip in CHIPS:
             tk.Button(chips, text=chip, command=lambda c=chip: self._submit(c),
@@ -86,7 +138,7 @@ class Hud:
                       font=("Segoe UI", 9), padx=10, pady=5).pack(
                           side="left", padx=3, pady=2)
 
-        self.transcript = tk.Text(self.root, bg=PANEL, fg=INK, relief="flat",
+        self.transcript = tk.Text(self.hud, bg=PANEL, fg=INK, relief="flat",
                                   wrap="word", font=("Segoe UI", 11),
                                   padx=14, pady=10, state="disabled",
                                   insertbackground=INK)
@@ -95,144 +147,310 @@ class Hud:
         self.transcript.tag_configure("ma", foreground=INK, spacing1=8)
         self.transcript.tag_configure("sys", foreground="#fbbf24", spacing1=8)
 
-        bar = tk.Frame(self.root, bg=BG)
+        bar = tk.Frame(self.hud, bg=BG)
         bar.pack(fill="x", padx=14, pady=(0, 14))
         self.entry = tk.Entry(bar, bg=PANEL, fg=INK, relief="flat",
                               font=("Segoe UI", 12), insertbackground=INK)
         self.entry.pack(side="left", fill="x", expand=True, ipady=9, padx=(0, 8))
         self.entry.bind("<Return>", lambda _e: self._submit())
-        self.entry.focus_set()
-        tk.Button(bar, text="🎙", command=self._listen, bg="#0e7490", fg="white",
-                  activebackground="#0891b2", relief="flat", bd=0, cursor="hand2",
-                  font=("Segoe UI", 13), padx=12, pady=4).pack(side="left", padx=(0, 8))
+        tk.Button(bar, text="🎙", command=self._mic_pressed, bg="#0e7490",
+                  fg="white", activebackground="#0891b2", relief="flat", bd=0,
+                  cursor="hand2", font=("Segoe UI", 13),
+                  padx=12, pady=4).pack(side="left", padx=(0, 8))
         tk.Button(bar, text="Send", command=lambda: self._submit(), bg="#155eef",
                   fg="white", activebackground="#2e6bff", relief="flat", bd=0,
                   cursor="hand2", font=("Segoe UI", 11, "bold"),
                   padx=16, pady=6).pack(side="left")
 
     def _drag_start(self, event: tk.Event) -> None:
-        self._drag = (event.x_root - self.root.winfo_x(),
-                      event.y_root - self.root.winfo_y())
+        self._drag = (event.x_root - self.hud.winfo_x(),
+                      event.y_root - self.hud.winfo_y())
 
     def _drag_move(self, event: tk.Event) -> None:
         dx, dy = self._drag
-        self.root.geometry(f"+{event.x_root - dx}+{event.y_root - dy}")
+        self.hud.geometry(f"+{event.x_root - dx}+{event.y_root - dy}")
+
+    # -- mini orb interaction -------------------------------------------------
+    def _mini_press(self, event: tk.Event) -> None:
+        self._mini_origin = (event.x_root, event.y_root,
+                             self.root.winfo_x(), self.root.winfo_y())
+        self._mini_moved = False
+
+    def _mini_drag(self, event: tk.Event) -> None:
+        ox, oy, wx, wy = self._mini_origin
+        if abs(event.x_root - ox) + abs(event.y_root - oy) > 5:
+            self._mini_moved = True
+        self.root.geometry(f"+{wx + event.x_root - ox}+{wy + event.y_root - oy}")
+
+    def _mini_release(self, _event: tk.Event) -> None:
+        if not self._mini_moved:  # a click, not a drag: summon
+            self._summon()
+
+    def _mini_menu(self, event: tk.Event) -> None:
+        menu = tk.Menu(self.root, tearoff=0, bg=PANEL, fg=INK,
+                       activebackground="#16213f", activeforeground=INK)
+        menu.add_command(label="Open", command=self._summon)
+        menu.add_command(label="Sleep", command=self._sleep)
+        menu.add_checkbutton(label="Voice", variable=tk.BooleanVar(value=self.voice_on),
+                             command=self._toggle_voice)
+        menu.add_separator()
+        menu.add_command(label="Exit", command=self._exit)
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def _toggle_voice(self) -> None:
+        self.voice_on = not self.voice_on
+        self.speaker.enabled = self.voice_on
+        if self.voice_on:
+            self.speaker.start()
+            self._start_voice_loop()
+            self._say("Ma", "Voice on. Call Ma or Jarvis.")
+        else:
+            self.speaker.interrupt()
+            self._say("Ma", "Voice off. Click the orb or type to talk to me.")
+
+    def _toggle(self) -> None:
+        if self.presence.awake:
+            self._sleep()
+        else:
+            self._summon()
+
+    # -- presence: summon / sleep with animation -------------------------------
+    def _summon(self, greet: bool = False) -> None:
+        self.presence.summon()
+        if self._animating:
+            return
+        self._set_state("listening" if self._voice_active() else "idle")
+        self.hud.deiconify()
+        self.hud.lift()
+        self.hud.focus_force()
+        self.entry.focus_set()
+        self._animate_in()
+        if greet:
+            name = self.assistant.settings.user_name
+            text = f"Yes{', ' + name if name else ''}? I am listening."
+            self._say("Ma", text)
+            self.speaker.say(text)
+        if self.voice_on and not self.listener.available and not self._no_mic_warned:
+            self._no_mic_warned = True
+            self._say("Ma", "Voice input is not installed yet, so I cannot hear "
+                            "wake calls. Run: pip install -r "
+                            "requirements-voice.txt — clicking the orb and "
+                            "typing work fully meanwhile.")
+
+    def _sleep(self) -> None:
+        self.presence.sleep()
+        self._set_state("asleep")
+        if self.hud.state() != "withdrawn":
+            self._animate_out()
+
+    def _animate_in(self) -> None:
+        """Smooth fade + slight scale-up (Tkinter-feasible approximation)."""
+        self._animating = True
+        x, y = self.hud.winfo_x(), self.hud.winfo_y()
+        steps = 10
+
+        def step(i: int = 0) -> None:
+            frac = (i + 1) / steps
+            ease = 1 - (1 - frac) ** 3
+            w = int(HUD_W * (0.92 + 0.08 * ease))
+            h = int(HUD_H * (0.92 + 0.08 * ease))
+            self.hud.geometry(f"{w}x{h}+{x + (HUD_W - w) // 2}+{y + (HUD_H - h) // 2}")
+            try:
+                self.hud.attributes("-alpha", ease)
+            except tk.TclError:
+                pass
+            if i + 1 < steps:
+                self.root.after(16, step, i + 1)
+            else:
+                self.hud.geometry(f"{HUD_W}x{HUD_H}+{x}+{y}")
+                self._animating = False
+
+        step()
+
+    def _animate_out(self) -> None:
+        self._animating = True
+        steps = 8
+
+        def step(i: int = 0) -> None:
+            frac = (i + 1) / steps
+            try:
+                self.hud.attributes("-alpha", 1 - frac)
+            except tk.TclError:
+                pass
+            if i + 1 < steps:
+                self.root.after(16, step, i + 1)
+            else:
+                self.hud.withdraw()
+                try:
+                    self.hud.attributes("-alpha", 1.0)
+                except tk.TclError:
+                    pass
+                self._animating = False
+
+        step()
+
+    def _exit(self) -> None:
+        if self._exiting:
+            return
+        self._exiting = True
+        self._voice_stop.set()
+        self.root.after(150, self.root.destroy)
+
+    # -- background voice loop (exactly one) -----------------------------------
+    def _voice_active(self) -> bool:
+        return bool(self.voice_on and self.listener.available)
+
+    def _start_voice_loop(self) -> None:
+        if not self._voice_active():
+            return
+        if self._voice_thread and self._voice_thread.is_alive():
+            return  # never double-listen
+        self._voice_stop.clear()
+        self._voice_thread = threading.Thread(
+            target=self._voice_loop, name="ma-voice-loop", daemon=True)
+        self._voice_thread.start()
+
+    def _voice_loop(self) -> None:
+        while not self._voice_stop.is_set():
+            if not self.voice_on:
+                time.sleep(0.3)
+                continue
+            if self.speaker.is_speaking:
+                time.sleep(0.15)  # do not listen to my own voice
+                continue
+            heard = self.listener.listen(timeout=5.0, phrase_limit=14.0,
+                                         retry=False)
+            if heard and not self._voice_stop.is_set():
+                self._events.put(("heard", heard, ""))
+
+    def _mic_pressed(self) -> None:
+        if not self.listener.available:
+            self._say("Ma", "Voice input is not installed yet. Run: "
+                            "pip install -r requirements-voice.txt — "
+                            "typing works fully meanwhile.")
+            return
+        self.voice_on = True
+        self.speaker.interrupt()  # barge-in
+        self._set_state("listening")
+        self._start_voice_loop()
 
     # -- orb animation -------------------------------------------------------
     def _tick(self) -> None:
+        self._draw_orb(self.mini_canvas, MINI / 2, MINI / 2, 0.42)
+        if self.hud.state() != "withdrawn":
+            w = max(self.canvas.winfo_width(), 200)
+            self._draw_orb(self.canvas, w / 2, 125, 1.0)
+        self.root.after(16, self._tick)  # ~60 fps
+
+    def _draw_orb(self, c: tk.Canvas, cx: float, cy: float, scale: float) -> None:
         """Realistic arc reactor: layered metal rings, copper-coil segments,
         tick marks, rotating segmented rings, energy arcs, glowing core.
-        State-reactive: idle breathe, listening ripple, thinking fast spin,
-        speaking pulse. Canvas gradients are simulated with layered ovals."""
-        c = self.canvas
+        State-reactive: asleep dim, idle breathe, listening ripple,
+        thinking fast spin, speaking pulse."""
         c.delete("orb")
-        w = max(c.winfo_width(), 200)
-        cx, cy = w / 2, 125
         t = time.time() - self._start
         color = STATE_COLORS[self.state]
-        speed = {"idle": 0.35, "listening": 1.4, "thinking": 3.0,
-                 "speaking": 1.2}[self.state]
+        speed = {"asleep": 0.12, "idle": 0.35, "listening": 1.4,
+                 "thinking": 3.0, "speaking": 1.2}[self.state]
         if self.state == "speaking":
             pulse = 1 + 0.045 * math.sin(t * 9) + 0.03 * math.sin(t * 23)
         elif self.state == "listening":
             pulse = 1 + 0.05 * math.sin(t * 5)
         else:
-            pulse = 1 + 0.025 * math.sin(t * 1.6)  # idle breathe
+            pulse = 1 + 0.025 * math.sin(t * 1.6)
 
         def ring(r, outline, width=1, fill=""):
-            rr = r * pulse
+            rr = r * pulse * scale
             c.create_oval(cx - rr, cy - rr, cx + rr, cy + rr, outline=outline,
-                          width=width, fill=fill, tags="orb")
+                          width=max(1, round(width * scale)), fill=fill, tags="orb")
 
         def arc(r, start, extent, outline, width=2):
-            rr = r * pulse
+            rr = r * pulse * scale
             c.create_arc(cx - rr, cy - rr, cx + rr, cy + rr, start=start,
                          extent=extent, style="arc", outline=outline,
-                         width=width, tags="orb")
+                         width=max(1, round(width * scale)), tags="orb")
 
-        # -- ambient glow (layered ovals fake a radial gradient) ----------
+        def pt(r, a):
+            return (cx + r * pulse * scale * math.cos(a),
+                    cy + r * pulse * scale * math.sin(a))
+
         for r, shade in ((118, "#0a1626"), (108, "#0c1d33"), (99, "#0e2745")):
             ring(r, shade, width=10)
-        # -- outer metal housing ------------------------------------------
         ring(94, "#2b3a52", width=7)
         ring(94, "#54677f", width=1)
         ring(89, "#1a2436", width=3)
-        # housing bolts
         for i in range(12):
-            a = math.radians(i * 30)
-            x, y = cx + 94 * pulse * math.cos(a), cy + 94 * pulse * math.sin(a)
-            c.create_oval(x - 2.4, y - 2.4, x + 2.4, y + 2.4,
+            x, y = pt(94, math.radians(i * 30))
+            b = 2.4 * scale
+            c.create_oval(x - b, y - b, x + b, y + b,
                           fill="#8fa5bf", outline="#22304a", tags="orb")
-        # tick marks on the housing
         for i in range(60):
             a = math.radians(i * 6)
-            r1, r2 = 83, 87 if i % 5 else 89
-            c.create_line(cx + r1 * pulse * math.cos(a), cy + r1 * pulse * math.sin(a),
-                          cx + r2 * pulse * math.cos(a), cy + r2 * pulse * math.sin(a),
+            x1, y1 = pt(83, a)
+            x2, y2 = pt(87 if i % 5 else 89, a)
+            c.create_line(x1, y1, x2, y2,
                           fill=color if i % 5 == 0 else "#33506e", width=1, tags="orb")
-        # -- rotating segmented energy rings (counter-rotating) ------------
         for radius, segments, direction, width in ((78, 6, 1, 5), (68, 8, -1, 4)):
             offset = (t * 45 * speed * direction) % 360
             span = 360 / segments
             for i in range(segments):
                 arc(radius, offset + i * span, span * 0.62, color, width=width)
                 arc(radius, offset + i * span, span * 0.62, "#dff6ff", width=1)
-        # -- copper coil blocks (the classic 10-coil look) ------------------
         coil_offset = (t * 12 * speed) % 360
         for i in range(10):
             a0 = math.radians(coil_offset + i * 36)
             for r_in, r_out, shade in ((46, 60, "#7c4a21"), (48, 58, "#b87333")):
                 pts = []
                 for da, r in ((-0.16, r_in), (0.16, r_in), (0.20, r_out), (-0.20, r_out)):
-                    pts += [cx + r * pulse * math.cos(a0 + da),
-                            cy + r * pulse * math.sin(a0 + da)]
+                    pts += list(pt(r, a0 + da))
                 c.create_polygon(pts, fill=shade, outline="#3a2410", tags="orb")
-            # coil glow seam
-            x1, y1 = cx + 46 * pulse * math.cos(a0), cy + 46 * pulse * math.sin(a0)
-            x2, y2 = cx + 60 * pulse * math.cos(a0), cy + 60 * pulse * math.sin(a0)
-            c.create_line(x1, y1, x2, y2, fill=color, width=2, tags="orb")
+            x1, y1 = pt(46, a0)
+            x2, y2 = pt(60, a0)
+            c.create_line(x1, y1, x2, y2, fill=color,
+                          width=max(1, round(2 * scale)), tags="orb")
         ring(62, "#2b3a52", width=2)
         ring(44, "#2b3a52", width=3)
-        # -- listening ripples ---------------------------------------------
         if self.state == "listening":
             for k in range(3):
                 phase = (t * 0.9 + k / 3) % 1.0
                 ring(96 + phase * 26, color, width=max(1, int(3 * (1 - phase))))
-        # -- energy arcs crackling between coils and core -------------------
         if self.state in ("thinking", "speaking", "listening"):
             for i in range(6):
                 a = t * speed * 2.4 + i * math.tau / 6
                 wobble = 4 * math.sin(t * 17 + i * 2.1)
-                x1, y1 = cx + 44 * pulse * math.cos(a), cy + 44 * pulse * math.sin(a)
-                xm = cx + (36 + wobble) * pulse * math.cos(a + 0.18)
-                ym = cy + (36 + wobble) * pulse * math.sin(a + 0.18)
-                x2, y2 = cx + 27 * pulse * math.cos(a), cy + 27 * pulse * math.sin(a)
+                x1, y1 = pt(44, a)
+                xm, ym = pt(36 + wobble, a + 0.18)
+                x2, y2 = pt(27, a)
                 c.create_line(x1, y1, xm, ym, x2, y2, fill="#e0f7ff",
-                              width=1.4, smooth=True, tags="orb")
-        # -- glowing core (layered gradient + white-hot centre) -------------
-        for r, shade in ((40, "#123a5c"), (34, color), (27, "#a5ecff"), (19, "#e8fbff")):
-            ring(r, "", fill=shade)
-        core = 12 * pulse * (1 + (0.18 * math.sin(t * 11)
-                                  if self.state == "speaking" else 0))
+                              width=max(1, round(1.4 * scale)), smooth=True, tags="orb")
+        core_shade = color if self.state != "asleep" else "#1d3a4d"
+        for r, shade in ((40, "#123a5c"), (34, core_shade), (27, "#a5ecff"),
+                         (19, "#e8fbff")):
+            ring(r, "", fill=shade if self.state != "asleep" or r < 30 else "#274b63")
+        core = 12 * pulse * scale * (1 + (0.18 * math.sin(t * 11)
+                                          if self.state == "speaking" else 0))
         c.create_oval(cx - core, cy - core, cx + core, cy + core,
-                      fill="#ffffff", outline="", tags="orb")
-        # orbiting sparks while active
-        if self.state != "idle":
+                      fill="#ffffff" if self.state != "asleep" else "#9fc6dd",
+                      outline="", tags="orb")
+        if self.state not in ("idle", "asleep"):
             for i in range(12):
                 a = t * speed * 1.8 + i * math.tau / 12
                 r = 72 + 7 * math.sin(t * 4 + i * 1.7)
-                x, y = cx + r * pulse * math.cos(a), cy + r * pulse * math.sin(a)
-                c.create_oval(x - 2, y - 2, x + 2, y + 2, fill="#dff6ff",
+                x, y = pt(r, a)
+                s = max(1.2, 2 * scale)
+                c.create_oval(x - s, y - s, x + s, y + s, fill="#dff6ff",
                               outline="", tags="orb")
-        self.root.after(16, self._tick)  # ~60 fps
 
     def _set_state(self, state: str) -> None:
+        if not self.presence.awake and state != "asleep":
+            state = "asleep" if state == "idle" else state
         self.state = state
-        self.status.configure(
-            text=f"● {state.upper()}" + {"idle": " — ready", "listening": " — say hey ma",
-                                         "thinking": " — working on it",
-                                         "speaking": ""}[state],
-            fg=STATE_COLORS[state])
+        labels = {"asleep": "● ASLEEP — call Ma or Jarvis",
+                  "idle": "● IDLE — ready",
+                  "listening": "● LISTENING — say a command, or sleep",
+                  "thinking": "● THINKING — working on it",
+                  "speaking": "● SPEAKING"}
+        self.status.configure(text=labels[state], fg=STATE_COLORS[state])
 
     # -- conversation ---------------------------------------------------------
     def _say(self, who: str, text: str) -> None:
@@ -247,62 +465,89 @@ class Hud:
         if not text:
             return
         self.entry.delete(0, "end")
+        self.presence.awake = True
         self._say("You", text)
         self._set_state("thinking")
         threading.Thread(target=self._work, args=(text,), daemon=True).start()
 
     def _work(self, text: str) -> None:
         reply = self.assistant.handle(text)
-        self._events.put(("reply", reply.text))
-        self.speaker.say(reply.text)
+        self._events.put(("reply", reply.text, reply.action))
+        if reply.action != "hide":
+            self.speaker.say(reply.text)
+        else:
+            self.speaker.say("Going to sleep.")
         if reply.exit:
-            self._events.put(("exit", ""))
+            self._events.put(("exit", "", ""))
 
-    def _listen(self) -> None:
-        if not self.listener.available:
-            self._say("Ma", "Voice input is not installed yet. Run: "
-                            "pip install -r requirements-voice.txt — "
-                            "typing works fully meanwhile.")
+    def _handle_heard(self, heard: str) -> None:
+        decision = self.presence.feed(heard, source="voice")
+        if decision.action == "ignore":
+            return  # asleep: background talk, or debounced repeat wake
+        if decision.action == "exit":
+            self._say("You", heard)
+            self._say("Ma", "Shutting down. Goodbye.")
+            self.speaker.say("Shutting down. Goodbye.")
+            self._exit()
             return
-        self.speaker.interrupt()  # barge-in: stop talking, start listening
-        self._set_state("listening")
-
-        def job() -> None:
-            heard = self.listener.listen()
-            self._events.put(("heard", heard or ""))
-
-        threading.Thread(target=job, daemon=True).start()
+        if decision.action == "hide":
+            self._say("You", heard)
+            self._say("Ma", "Going to sleep. Call Ma or Jarvis when you need me.")
+            self.speaker.say("Going to sleep.")
+            self._sleep()
+            return
+        if decision.action == "confirm_exit":
+            self._summon()
+            self._submit(heard)
+            return
+        if decision.action == "summon":
+            self._summon(greet=not decision.command)
+            if decision.command:
+                self._say("You", heard)
+                self._set_state("thinking")
+                threading.Thread(target=self._work, args=(decision.command,),
+                                 daemon=True).start()
+            return
+        # Plain command while awake.
+        self._say("You", heard)
+        self._set_state("thinking")
+        threading.Thread(target=self._work, args=(decision.command,),
+                         daemon=True).start()
 
     def _poll(self) -> None:
         try:
             while True:
-                kind, payload = self._events.get_nowait()
+                kind, payload, action = self._events.get_nowait()
                 if kind == "reply":
                     self._say("Ma", payload)
-                    if self.state == "thinking":
-                        self._set_state("idle")
+                    if action == "hide":
+                        self.root.after(900, self._sleep)
+                    elif action == "summon":
+                        self._summon()
+                    elif self.state == "thinking":
+                        self._set_state("listening" if self._voice_active() else "idle")
                 elif kind == "reminder":
+                    self._summon()  # reminders come to you, even from sleep
                     self._say("⏰", payload)
                     self.speaker.say(payload)
                 elif kind == "state":
-                    self._set_state(payload)
-                elif kind == "heard":
-                    self._set_state("idle")
-                    if payload:
-                        self.entry.delete(0, "end")
-                        self.entry.insert(0, payload)
-                        self._submit()
+                    if payload == "speaking":
+                        self._set_state("speaking")
+                    elif self.presence.awake:
+                        self._set_state("listening" if self._voice_active() else "idle")
                     else:
-                        self._say("Ma", "I did not catch that. Try again, a bit closer "
-                                        "to the mic.")
+                        self._set_state("asleep")
+                elif kind == "heard":
+                    self._handle_heard(payload)
                 elif kind == "exit":
-                    self.root.after(1200, self.root.destroy)
+                    self.root.after(1400, self._exit)
         except queue.Empty:
             pass
         self.root.after(60, self._poll)
 
     def run(self) -> int:
         self.root.mainloop()
+        self._voice_stop.set()
         self.assistant.stop_scheduler()
         self.speaker.stop()
         return 0

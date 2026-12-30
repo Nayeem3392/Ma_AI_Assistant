@@ -53,7 +53,9 @@ def test_close_does_not_shutdown(ma):
     # Old bug: substring "close" killed the app.
     reply = ma.handle("close youtube")
     assert not reply.exit
-    assert ma.handle("bye").exit is True
+    # "bye" now sleeps (hides); only explicit phrases close fully.
+    assert ma.handle("bye").action == "hide"
+    assert ma.handle("shutdown assistant").exit is True
 
 
 def test_memory_roundtrip(ma):
@@ -158,3 +160,90 @@ def test_voice_picking():
     assert pick_voice(voices).name == "Microsoft Aria Natural"
     assert pick_voice(voices, preferred="heera").name == "Microsoft Heera"
     assert pick_voice([]) is None
+
+
+# -- presence: summon / sleep ------------------------------------------------
+from ma.presence import PresenceController, classify
+
+
+@pytest.mark.parametrize("phrase", ["ma", "jarvis", "hey ma", "hello jarvis",
+                                    "wake up ma", "wake up jarvis",
+                                    "ma come here", "hey jarvis come here"])
+def test_wake_phrases(phrase):
+    assert classify(phrase) == ("wake", "")
+    assert strip_wake(phrase)[1] is True
+
+
+def test_wake_with_command():
+    assert classify("jarvis tell a joke") == ("wake", "tell a joke")
+    assert classify("hey ma what time is it") == ("wake", "what time is it")
+    assert classify("wake up at 6") == ("command", "wake up at 6")
+
+
+@pytest.mark.parametrize("phrase", ["sleep", "go to sleep", "hide", "go away",
+                                    "dismiss", "that's all", "go to sleep jarvis",
+                                    "sleep ma", "bye", "good night"])
+def test_sleep_phrases(phrase):
+    assert classify(phrase)[0] == "sleep"
+
+
+@pytest.mark.parametrize("phrase", ["show yourself", "come back", "come here"])
+def test_show_phrases(phrase):
+    assert classify(phrase)[0] == "show"
+
+
+def test_exit_is_distinct_from_sleep():
+    assert classify("shutdown assistant")[0] == "exit"
+    assert classify("exit ma")[0] == "exit"
+    assert classify("exit jarvis")[0] == "exit"
+    assert classify("shutdown")[0] == "ambiguous_exit"
+    assert classify("close youtube")[0] == "command"
+
+
+def test_presence_state_machine():
+    p = PresenceController(awake=False)
+    # Asleep: background talk and plain commands are ignored.
+    assert p.feed("tell a joke").action == "ignore"
+    assert p.feed("what is the weather").action == "ignore"
+    assert p.feed("sleep").action == "ignore"
+    # Wake name summons; command rides along.
+    d = p.feed("jarvis tell a joke")
+    assert (d.action, d.command, d.awake) == ("summon", "tell a joke", True)
+    # Awake: plain commands run.
+    d = p.feed("tell a joke")
+    assert (d.action, d.command) == ("command", "tell a joke")
+    # Sleep hides; back to wake-only.
+    assert p.feed("that's all").action == "hide"
+    assert p.awake is False
+    assert p.feed("tell a joke").action == "ignore"
+    # Show summons again; explicit exit closes even from sleep.
+    assert p.feed("come back").action == "summon"
+    assert p.feed("sleep").action == "hide"
+    assert p.feed("shutdown assistant").action == "exit"
+
+
+def test_presence_wake_debounce():
+    p = PresenceController(awake=False, debounce_seconds=1.5)
+    assert p.feed("ma", now=100.0).action == "summon"
+    assert p.feed("ma", now=100.5).action == "ignore"      # repeat shout
+    assert p.feed("ma tell a joke", now=100.6).command == "tell a joke"
+    assert p.feed("jarvis", now=102.0).action == "summon"  # after debounce
+
+
+def test_brain_presence_actions(ma):
+    assert ma.handle("jarvis").action == "summon"
+    assert ma.handle("jarvis tell a joke").intent == "joke"
+    assert ma.handle("ma tell a joke").intent == "joke"
+    reply = ma.handle("sleep")
+    assert (reply.intent, reply.action, reply.exit) == ("sleep", "hide", False)
+    assert ma.handle("show yourself").action == "summon"
+    reply = ma.handle("shutdown assistant")
+    assert reply.exit is True and reply.action == "exit"
+
+
+def test_brain_ambiguous_exit_confirms(ma):
+    reply = ma.handle("shutdown")
+    assert not reply.exit and "sleep" in reply.text.lower()
+    assert ma.handle("sleep").action == "hide"  # choosing sleep instead
+    ma.handle("exit")
+    assert ma.handle("yes").exit is True

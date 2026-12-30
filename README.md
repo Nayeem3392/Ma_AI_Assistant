@@ -6,11 +6,26 @@ Text mode always works, even with no mic, no speakers and no internet.
 
 ## What it can do
 
+- **Summon / sleep presence** — Ma lives as a small floating arc-reactor
+  orb on your screen (always on top, draggable). Call **"Ma"** or
+  **"Jarvis"** — "hey jarvis", "wake up ma", "ma come here" — or click the
+  orb, and the full HUD animates in, listening. While asleep only wake
+  phrases act; background talk is ignored. Say **"sleep"**, **"hide"**,
+  **"go away"** or **"that's all"** and Ma shrinks back to the mini orb.
+  **"Show yourself"** / **"come back"** summons again. Only
+  **"shutdown assistant"** (or "exit ma" / "exit jarvis") closes Ma fully;
+  a bare "shutdown" asks whether you meant close or sleep. Right-click the
+  orb for Open / Sleep / Voice on-off / Exit. **Ctrl+Alt+M** toggles
+  summon/sleep while the app has focus (Tkinter cannot register a true
+  system-wide hotkey without extra dependencies). Set `MA_START_AWAKE=1`
+  in `.env` to start with the full HUD open instead of the mini orb.
 - **Jarvis HUD** — dark glass window with a realistic arc-reactor orb that
   breathes when idle, ripples while listening, spins while thinking and
   pulses while speaking. Chat transcript, quick-action chips, drag by the
   header, always-on-top toggle.
-- **Voice** — say **"hey ma"** then your command. Clear queued speech
+- **Voice** — a background listening loop runs continuously (one thread,
+  never freezes the UI, pauses while Ma is speaking). Say **"hey ma"** or
+  **"jarvis tell a joke"**; while awake every command works. Clear queued speech
   (best Windows voice auto-picked, sentence-chunked, interruptible —
   press the mic to barge in). Speech recognition defaults to **en-IN**
   with cached room calibration and typo-tolerant command matching, so
@@ -72,6 +87,8 @@ Copy `.env.example` to `.env`. Everything is optional:
 
 ## Commands to try
 
+`Ma` / `Jarvis` (summon) · `jarvis tell a joke` · `sleep` · `hide` ·
+`that's all` · `show yourself` · `shutdown assistant` ·
 `help` · `weather in Hyderabad` · `calculate 15 percent of 2400` ·
 `convert 5 km to miles` · `remember that my exam is on Monday` ·
 `add todo finish assignment` · `remind me in 10 minutes to drink water` ·
@@ -89,7 +106,8 @@ ma/
   knowledge.py      Gemini -> DuckDuckGo -> Wikipedia -> honest offline
   calc.py           safe AST calculator + unit conversion
   voice.py          queued interruptible TTS + calibrated STT
-  hud.py            arc-reactor HUD (Tkinter, ~60 fps, never freezes)
+  hud.py            mini orb + summonable arc-reactor HUD (~60 fps)
+  presence.py       summon/sleep state machine (wake names, debounce)
   cli.py            --text / --voice / --hud
 tests/test_ma.py    headless tests (no Windows/mic/network needed)
 ```

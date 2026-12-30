@@ -33,6 +33,7 @@ class Settings:
     gemini_model: str = "gemini-2.5-flash"
     allow_network: bool = True
     voice_enabled: bool = True
+    start_awake: bool = False
     stt_language: str = "en-IN"
     tts_rate: int = 175
     tts_voice: str = ""
@@ -54,6 +55,7 @@ class Settings:
             gemini_model=os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
             allow_network=os.environ.get("MA_OFFLINE", "") not in ("1", "true", "yes"),
             voice_enabled=os.environ.get("MA_VOICE", "1") not in ("0", "false", "no"),
+            start_awake=os.environ.get("MA_START_AWAKE", "") in ("1", "true", "yes"),
             stt_language=os.environ.get("MA_STT_LANGUAGE", "en-IN") or "en-IN",
             tts_rate=int(os.environ.get("MA_TTS_RATE", "175") or 175),
             tts_voice=os.environ.get("MA_TTS_VOICE", ""),

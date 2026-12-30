@@ -12,15 +12,7 @@ from . import knowledge, skills
 from .calc import CalcError, calculate, convert, format_number
 from .config import Settings
 from .memory import Memory
-
-WAKE = re.compile(r"^(?:hey|hello|hi|ok|okay)\s+ma\b[\s,!.:-]*", re.IGNORECASE)
-
-
-def strip_wake(text: str) -> tuple[str, bool]:
-    match = WAKE.match(text.strip())
-    if match:
-        return text.strip()[match.end():].strip(), True
-    return text.strip(), False
+from .presence import classify, strip_wake  # noqa: F401  (re-exported)
 
 
 # Command vocabulary for typo correction. Only these words get fuzzy-fixed,
@@ -31,7 +23,8 @@ COMMAND_WORDS = ["weather", "remind", "reminder", "timer", "calculate", "convert
                  "todo", "todos", "search", "time", "date", "help", "system",
                  "youtube", "google", "github", "notepad", "calculator",
                  "shutdown", "exit", "temperature", "morning", "notes", "show",
-                 "list", "next", "previous", "stop"]
+                 "list", "next", "previous", "stop", "sleep", "hide", "dismiss",
+                 "jarvis", "wake"]
 _SYNONYMS = [
     (r"^(?:please )?(?:launch|start|run) ", "open "),
     (r"^(?:please )?put on ", "play "),
@@ -73,6 +66,8 @@ class Reply:
     text: str
     intent: str = "chat"
     exit: bool = False
+    # Presence action for the UI to consume: summon | hide | exit | ""
+    action: str = ""
 
 
 def parse_duration(text: str) -> float | None:
@@ -121,7 +116,9 @@ HELP = """Here is what I can do — just ask naturally:
 • System: "system info", "take a screenshot"
 • Fun: "tell me a joke", "give me a quote"
 • Knowledge: "who is Alan Turing", "what is photosynthesis", "search for best laptops"
-Say "bye" or "exit" to close me. Wake me with "hey ma"."""
+Presence: call "Ma" or "Jarvis" and I come on screen ("hey jarvis",
+"wake up ma", "ma come here"). Say "sleep", "hide" or "that's all" and I
+shrink back to the mini orb. Say "shutdown assistant" to close me fully."""
 
 
 class Assistant:
@@ -158,16 +155,44 @@ class Assistant:
 
     # -- main entry --------------------------------------------------------
     def handle(self, raw: str) -> Reply:
-        text, woke = strip_wake(raw or "")
-        if not text:
+        kind, remainder = classify(raw or "")
+        if kind == "wake" and not remainder:
             name = self.settings.user_name
-            return Reply(f"Yes{', ' + name if name else ''}? I am listening.", "wake")
+            return Reply(f"Yes{', ' + name if name else ''}? I am listening.",
+                         "wake", action="summon")
+        if kind in ("sleep", "show", "exit", "ambiguous_exit") \
+                and not self._pending_confirm:
+            if kind == "sleep":
+                reply = Reply("Going to sleep. Call Ma or Jarvis when you need me.",
+                              "sleep", action="hide")
+            elif kind == "show":
+                name = self.settings.user_name
+                reply = Reply(f"Here{', ' + name if name else ''}. I am listening.",
+                              "wake", action="summon")
+            elif kind == "exit":
+                reply = Reply("Shutting down. Goodbye.", "exit",
+                              exit=True, action="exit")
+            else:
+                self._pending_confirm = "exit_assistant"
+                reply = Reply("Close me fully, or just sleep? Say yes to close, "
+                              "or say sleep to hide me.", "confirm")
+            self.memory.log("user", (raw or "").strip())
+            self.memory.log("assistant", reply.text)
+            return reply
+        text = remainder if kind == "wake" else (raw or "").strip()
         self.memory.log("user", text)
         if self._pending_confirm:
             answer = text.lower().strip(" .!")
             pending, self._pending_confirm = self._pending_confirm, None
-            if answer in ("yes", "yeah", "yep", "confirm", "do it", "sure", "ok", "okay"):
-                if pending == "clear_memory":
+            if pending == "exit_assistant" and answer in (
+                    "sleep", "hide", "just sleep", "go to sleep"):
+                reply = Reply("Going to sleep. Call Ma or Jarvis when you need me.",
+                              "sleep", action="hide")
+            elif answer in ("yes", "yeah", "yep", "confirm", "do it", "sure", "ok", "okay"):
+                if pending == "exit_assistant":
+                    reply = Reply("Shutting down. Goodbye.", "exit",
+                                  exit=True, action="exit")
+                elif pending == "clear_memory":
                     self.memory.clear_all()
                     reply = Reply("Done. Memory, notes, tasks and reminders cleared.",
                                   "confirm")
@@ -190,12 +215,11 @@ class Assistant:
             return Reply("That will erase my memory, notes, tasks and reminders. "
                          "Say yes to confirm, or anything else to cancel.", "confirm")
         # exit — exact phrases only (the old substring bug closed on "close youtube")
-        if t in ("bye", "goodbye", "exit", "quit", "shutdown", "close yourself",
-                 "good night"):
-            return Reply("Goodbye. I will be here when you need me.", "exit", exit=True)
+        if t in ("shutdown assistant", "exit ma", "exit jarvis"):
+            return Reply("Shutting down. Goodbye.", "exit", exit=True, action="exit")
         if t in ("help", "what can you do", "commands", "menu"):
             return Reply(HELP, "help")
-        if re.fullmatch(r"(hi|hello|hey|yo|good morning|good afternoon|good evening)( ma)?", t):
+        if re.fullmatch(r"(hi|hello|hey|yo|good morning|good afternoon|good evening)( ma| jarvis)?", t):
             hour = datetime.now().hour
             greet = ("Good morning" if hour < 12 else
                      "Good afternoon" if hour < 17 else "Good evening")

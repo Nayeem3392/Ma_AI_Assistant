@@ -72,6 +72,7 @@ class Speaker:
         self._engine = None
         self._interrupt = threading.Event()
         self.available = False
+        self.is_speaking = False
         self.on_speaking = None  # callable(bool)
 
     def start(self) -> bool:
@@ -106,6 +107,7 @@ class Speaker:
                 break
             self._interrupt.clear()
             try:
+                self.is_speaking = True
                 if self.on_speaking:
                     self.on_speaking(True)
                 for chunk in chunk_sentences(text):
@@ -116,6 +118,7 @@ class Speaker:
             except Exception:
                 pass
             finally:
+                self.is_speaking = False
                 if self.on_speaking:
                     self.on_speaking(False)
 
