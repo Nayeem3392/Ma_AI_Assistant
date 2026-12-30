@@ -323,7 +323,10 @@ def test_tts_all_backends_fail_is_loud_not_silent():
     assert "--voice-test" in speaker.status
     assert speaker.error and not speaker.available
     assert statuses and statuses[-1] == speaker.status
-    assert speaker.say("Anyone there?") is False  # not queued forever
+    # A failed chain must not kill voice for the session: the next reply
+    # is accepted and retries the whole chain from the top.
+    assert speaker.say("Anyone there?") is True
+    assert speaker.wait_idle(timeout=5)
     assert any("Voice: OFF" in line for line in logs)
     speaker.stop()
 
@@ -377,7 +380,9 @@ def test_voice_test_reports_pass_fail_skip():
     assert run_voice_test(phrase, factories=factories, out=lines.append) == 0
     text = "\n".join(lines)
     assert "FAIL" in text and "PASS" in text and "SKIP" in text
-    assert factories[1][2](175, "").spoken == [phrase]
+    # Voice test speaks twice: first AND second utterance must work.
+    assert factories[1][2](175, "").spoken == [
+        phrase, "Second check. I can keep talking."]
 
 
 def test_voice_test_all_fail_returns_1():
@@ -413,3 +418,199 @@ def test_sapi_rate_and_powershell_stdin_safety():
     if command is not None:  # text travels via stdin, never in the command
         assert "System.Speech" in command[-1]
         assert "ReadToEnd" in command[-1]
+
+
+# -- Regression: "only the first reply speaks, then text only" ---------------
+def test_three_consecutive_utterances_all_speak():
+    backend = FakeBackend()
+    speaker = _speaker([_factory(backend)])
+    for line in ("First answer.", "Second answer.", "Third answer."):
+        assert speaker.say(line)
+        assert speaker.wait_idle(timeout=5)
+        assert speaker.is_speaking is False
+    speaker.stop()
+    assert backend.spoken == ["First answer.", "Second answer.",
+                              "Third answer."]
+
+
+def test_backend_failing_on_second_utterance_falls_back_and_recovers():
+    class FailsSecond(FakeBackend):
+        def speak(self, chunk, interrupt):
+            if self.spoken:  # first utterance fine, then it dies
+                raise RuntimeError("engine died after first reply")
+            self.spoken.append(chunk)
+
+    dying = FailsSecond("sapi", "SAPI")
+    backup = FakeBackend("powershell", "PowerShell speech")
+    speaker = _speaker([_factory(dying), _factory(backup)])
+    speaker.say("First answer.")
+    assert speaker.wait_idle(timeout=5)
+    speaker.say("Second answer.")   # dying backend fails -> backup speaks
+    assert speaker.wait_idle(timeout=5)
+    speaker.say("Third answer.")    # still speaking, not text-only
+    assert speaker.wait_idle(timeout=5)
+    speaker.stop()
+    assert dying.spoken == ["First answer."]
+    assert backup.spoken == ["Second answer.", "Third answer."]
+    assert speaker.status == "Voice: on (PowerShell speech)"
+
+
+def test_interrupt_then_speak_again_works():
+    class BlocksFirst(FakeBackend):
+        def speak(self, chunk, interrupt):
+            self.started.set()
+            if not self.spoken and chunk.startswith("Long"):
+                interrupt.wait(timeout=5)  # barge-in stops this one
+                return
+            self.spoken.append(chunk)
+
+    backend = BlocksFirst()
+    speaker = _speaker([_factory(backend)])
+    speaker.say("Long speech that gets interrupted.")
+    assert backend.started.wait(timeout=5)
+    speaker.interrupt()  # mic barge-in must not poison the next reply
+    assert speaker.wait_idle(timeout=5)
+    assert speaker.is_speaking is False
+    speaker.say("After interrupt.")
+    assert speaker.wait_idle(timeout=5)
+    speaker.say("And one more.")
+    assert speaker.wait_idle(timeout=5)
+    speaker.stop()
+    assert backend.spoken == ["After interrupt.", "And one more."]
+
+
+def test_hung_backend_watchdog_retries_on_next_backend():
+    logs = []
+
+    class Hangs(FakeBackend):
+        def speak(self, chunk, interrupt):
+            self.started.set()
+            _threading.Event().wait(timeout=30)  # ignores interrupt
+
+    backup = FakeBackend("powershell", "PowerShell speech")
+    speaker = Speaker(enabled=True, speech_timeout=0.3,
+                      backend_factories=[_factory(Hangs("sapi", "SAPI")),
+                                         _factory(backup)],
+                      log=logs.append)
+    speaker.say("Hello there.")
+    assert speaker.wait_idle(timeout=10)  # watchdog frees the queue
+    speaker.say("Second answer.")
+    assert speaker.wait_idle(timeout=10)
+    speaker.stop()
+    assert backup.spoken == ["Hello there.", "Second answer."]
+    assert speaker.is_speaking is False
+    assert any("hung" in line for line in logs)
+
+
+def test_silent_noop_backend_is_treated_as_failure():
+    class Silent(FakeBackend):
+        def speak(self, chunk, interrupt):
+            pass  # returns instantly, says nothing (reused-engine bug)
+
+    backup = FakeBackend("powershell", "PowerShell speech")
+    speaker = _speaker([_factory(Silent("pyttsx3", "pyttsx3")),
+                        _factory(backup)])
+    speaker.say("This is a fairly long sentence with many words in it.")
+    assert speaker.wait_idle(timeout=5)
+    speaker.stop()
+    assert backup.spoken == [
+        "This is a fairly long sentence with many words in it."]
+
+
+def test_failed_chain_retries_on_next_reply():
+    class Flaky(FakeBackend):
+        def speak(self, chunk, interrupt):
+            if not self.spoken and chunk.startswith("First"):
+                raise RuntimeError("not ready yet")
+            self.spoken.append(chunk)
+
+    backend = Flaky()
+    speaker = _speaker([_factory(backend)])
+    speaker.say("First try.")
+    assert speaker.wait_idle(timeout=5)
+    assert speaker.status.startswith("Voice: OFF")
+    speaker.say("Second try.")  # chain resets; voice comes back
+    assert speaker.wait_idle(timeout=5)
+    speaker.stop()
+    assert backend.spoken == ["Second try."]
+    assert speaker.status.startswith("Voice: on")
+
+
+def test_default_backend_order_sapi_first():
+    from ma.voice import default_backend_factories
+    names = [name for name, _label, _f in default_backend_factories()]
+    assert names == ["sapi", "pyttsx3", "powershell"]
+
+
+def test_pyttsx3_fresh_engine_per_utterance(monkeypatch):
+    import sys
+    import types
+
+    from ma.voice import _Pyttsx3Backend
+    engines = []
+
+    class FakeEngine:
+        def __init__(self):
+            self.said, self.stopped = [], False
+            engines.append(self)
+
+        def getProperty(self, _name):
+            return []
+
+        def setProperty(self, _name, _value):
+            pass
+
+        def say(self, text):
+            self.said.append(text)
+
+        def runAndWait(self):
+            pass
+
+        def stop(self):
+            self.stopped = True
+
+    fake = types.ModuleType("pyttsx3")
+    fake.init = lambda: FakeEngine()
+    monkeypatch.setitem(sys.modules, "pyttsx3", fake)
+    backend = _Pyttsx3Backend()
+    event = _threading.Event()
+    backend.speak("First.", event)
+    backend.speak("Second.", event)
+    # Never reuse: two utterances -> two engines, each stopped after use.
+    assert len(engines) == 2
+    assert [e.said for e in engines] == [["First."], ["Second."]]
+    assert all(e.stopped for e in engines)
+
+
+def test_sapi_fresh_voice_per_utterance(monkeypatch):
+    import sys
+    import types
+
+    import ma.voice as voice_mod
+    dispatches = []
+
+    class FakeVoice:
+        Rate = Volume = Voice = None
+
+        def GetVoices(self):
+            return []
+
+        def Speak(self, text, flags):
+            dispatches.append((text, flags))
+
+        def WaitUntilDone(self, _ms):
+            return True
+
+    client = types.ModuleType("win32com.client")
+    client.Dispatch = lambda _name: FakeVoice()
+    win32com = types.ModuleType("win32com")
+    win32com.client = client
+    monkeypatch.setitem(sys.modules, "win32com", win32com)
+    monkeypatch.setitem(sys.modules, "win32com.client", client)
+    monkeypatch.setattr(voice_mod._SapiBackend, "probe",
+                        staticmethod(lambda: (True, "fake")))
+    backend = voice_mod._SapiBackend()
+    event = _threading.Event()
+    backend.speak("First.", event)
+    backend.speak("Second.", event)
+    assert dispatches == [("First.", 1), ("Second.", 1)]

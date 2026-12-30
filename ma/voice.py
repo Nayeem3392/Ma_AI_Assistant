@@ -3,11 +3,17 @@
 Speaker: queued, sentence-chunked, interruptible TTS on its own thread with
 a fallback chain, tried in order until one actually speaks:
 
-1. pyttsx3 (COM-initialised in its thread on Windows — without that the
-   engine dies silently in a worker thread, which is exactly the bug that
-   made Ma inaudible),
-2. direct Windows SAPI via win32com,
+1. direct Windows SAPI via win32com — a FRESH SpVoice per utterance,
+2. pyttsx3 — a FRESH engine per utterance (reusing one engine is the
+   classic "speaks the first reply, then goes silent/hangs on the second
+   runAndWait()" bug, and engine.stop() from barge-in poisons a reused
+   engine permanently),
 3. PowerShell System.Speech.Synthesis (built into Windows, no pip deps).
+
+Every utterance runs under a watchdog: if a backend hangs or returns
+suspiciously instantly for a long chunk (silent no-op), it is interrupted,
+logged, and the chunk is retried on the next backend. A failed chain does
+not kill voice for the session — the next reply retries from the top.
 
 Every failure is logged and exposed via ``Speaker.status`` / ``.error`` so
 the HUD/CLI can show "Voice: on (SAPI)" or "Voice: OFF — ..." instead of
@@ -119,78 +125,20 @@ def _com_uninitialize(done: bool) -> None:
 # interrupt() stops current speech from another thread; close().
 # --------------------------------------------------------------------------
 
-class _Pyttsx3Backend:
-    name, label = "pyttsx3", "pyttsx3"
-
-    def __init__(self, rate: int = 175, voice: str = ""):
-        self.rate, self.voice = rate, voice
-        self._engine = None
-        self._com = False
-
-    @staticmethod
-    def probe() -> tuple[bool, str]:
-        try:
-            import pyttsx3  # noqa: F401
-            return True, "pyttsx3 installed"
-        except ImportError:
-            return False, f"pyttsx3 not installed ({INSTALL_HINT})"
-
-    def prepare(self) -> None:
-        if self._engine is not None:
-            return
-        ok, reason = self.probe()
-        if not ok:
-            raise BackendUnavailable(reason)
-        import pyttsx3
-        self._com = _com_initialize()
-        try:
-            engine = pyttsx3.init()  # SAPI5 on Windows
-        except Exception as exc:
-            _com_uninitialize(self._com)
-            self._com = False
-            raise BackendUnavailable(f"pyttsx3 engine failed to start: {exc}") from exc
-        try:
-            best = pick_voice(engine.getProperty("voices"), self.voice)
-            if best:
-                engine.setProperty("voice", best.id)
-        except Exception:
-            pass  # voice choice is cosmetic; speaking is not
-        engine.setProperty("rate", self.rate)      # clear, not rushed
-        engine.setProperty("volume", 1.0)          # normalised full volume
-        self._engine = engine
-
-    def speak(self, chunk: str, interrupt: threading.Event) -> None:
-        self.prepare()
-        self._engine.say(chunk)
-        self._engine.runAndWait()
-        if interrupt.is_set():
-            # A stopped pyttsx3 engine often refuses to speak again;
-            # force a fresh engine next time.
-            self._engine = None
-
-    def interrupt(self) -> None:
-        engine = self._engine
-        if engine is not None:
-            try:
-                engine.stop()
-            except Exception:
-                pass
-
-    def close(self) -> None:
-        self._engine = None
-        _com_uninitialize(self._com)
-        self._com = False
-
-
 class _SapiBackend:
-    """Direct Windows SAPI (SAPI.SpVoice) via pywin32."""
+    """Direct Windows SAPI (SAPI.SpVoice) via pywin32 — primary backend.
+
+    A fresh SpVoice is created for EVERY utterance, on the thread that
+    speaks it, with COM initialised/uninitialised around it. Reusing a
+    voice object across utterances/threads (especially after a purge from
+    barge-in) is how speech silently stops after the first reply.
+    """
 
     name, label = "sapi", "SAPI"
 
     def __init__(self, rate: int = 175, voice: str = ""):
         self.rate, self.voice = rate, voice
         self._voice = None
-        self._com = False
 
     @staticmethod
     def probe() -> tuple[bool, str]:
@@ -203,56 +151,133 @@ class _SapiBackend:
             return False, f"pywin32 not installed ({INSTALL_HINT})"
 
     def prepare(self) -> None:
-        if self._voice is not None:
-            return
         ok, reason = self.probe()
         if not ok:
             raise BackendUnavailable(reason)
-        import win32com.client
-        self._com = _com_initialize()
-        try:
-            voice = win32com.client.Dispatch("SAPI.SpVoice")
-        except Exception as exc:
-            _com_uninitialize(self._com)
-            self._com = False
-            raise BackendUnavailable(f"SAPI failed to start: {exc}") from exc
-        voice.Rate = sapi_rate(self.rate)
-        voice.Volume = 100
-        try:
-            tokens = list(voice.GetVoices())
-            wrappers = []
-            for token in tokens:
-                description = token.GetDescription()
-                wrappers.append(type("V", (), {
-                    "name": description, "languages": [], "id": token})())
-            best = pick_voice(wrappers, self.voice)
-            if best is not None:
-                voice.Voice = best.id
-        except Exception:
-            pass
-        self._voice = voice
 
     def speak(self, chunk: str, interrupt: threading.Event) -> None:
         self.prepare()
-        # SVSFlagsAsync=1 so we can poll for barge-in; purge=2 stops speech.
-        self._voice.Speak(chunk, 1)
-        while not self._voice.WaitUntilDone(80):
-            if interrupt.is_set():
-                self.interrupt()
-                return
+        import win32com.client
+        com = _com_initialize()
+        voice = None
+        try:
+            try:
+                voice = win32com.client.Dispatch("SAPI.SpVoice")
+            except Exception as exc:
+                raise BackendUnavailable(f"SAPI failed to start: {exc}") from exc
+            self._voice = voice
+            voice.Rate = sapi_rate(self.rate)
+            voice.Volume = 100
+            try:
+                wrappers = []
+                for token in list(voice.GetVoices()):
+                    wrappers.append(type("V", (), {
+                        "name": token.GetDescription(),
+                        "languages": [], "id": token})())
+                best = pick_voice(wrappers, self.voice)
+                if best is not None:
+                    voice.Voice = best.id
+            except Exception:
+                pass  # voice choice is cosmetic; speaking is not
+            # SVSFlagsAsync=1 so we can poll for barge-in on THIS thread
+            # (purging a COM object from another thread is unreliable).
+            voice.Speak(chunk, 1)
+            while not voice.WaitUntilDone(50):
+                if interrupt.is_set():
+                    try:
+                        voice.Speak("", 3)  # async + purge = stop now
+                    except Exception:
+                        pass
+                    return
+        finally:
+            self._voice = None
+            _com_uninitialize(com)
 
     def interrupt(self) -> None:
+        # The speak loop polls the interrupt event and purges itself;
+        # this cross-thread attempt is only a best-effort extra.
         voice = self._voice
         if voice is not None:
             try:
-                voice.Speak("", 3)  # async + purge-before-speak = stop now
+                voice.Speak("", 3)
             except Exception:
                 pass
 
     def close(self) -> None:
         self._voice = None
-        _com_uninitialize(self._com)
-        self._com = False
+
+
+class _Pyttsx3Backend:
+    """pyttsx3 with a FRESH engine per utterance — never reused.
+
+    Reusing one pyttsx3 engine is the well-known Windows failure where
+    the first runAndWait() speaks and later ones hang or return silently,
+    and engine.stop() (barge-in) can poison the engine for good. So:
+    COM init -> init -> say -> runAndWait -> stop -> delete -> COM uninit,
+    every single time.
+    """
+
+    name, label = "pyttsx3", "pyttsx3"
+
+    def __init__(self, rate: int = 175, voice: str = ""):
+        self.rate, self.voice = rate, voice
+        self._engine = None
+
+    @staticmethod
+    def probe() -> tuple[bool, str]:
+        try:
+            import pyttsx3  # noqa: F401
+            return True, "pyttsx3 installed"
+        except ImportError:
+            return False, f"pyttsx3 not installed ({INSTALL_HINT})"
+
+    def prepare(self) -> None:
+        ok, reason = self.probe()
+        if not ok:
+            raise BackendUnavailable(reason)
+
+    def speak(self, chunk: str, interrupt: threading.Event) -> None:
+        self.prepare()
+        import pyttsx3
+        com = _com_initialize()
+        engine = None
+        try:
+            try:
+                engine = pyttsx3.init()  # fresh engine, this utterance only
+            except Exception as exc:
+                raise BackendUnavailable(
+                    f"pyttsx3 engine failed to start: {exc}") from exc
+            self._engine = engine
+            try:
+                best = pick_voice(engine.getProperty("voices"), self.voice)
+                if best:
+                    engine.setProperty("voice", best.id)
+            except Exception:
+                pass  # voice choice is cosmetic; speaking is not
+            engine.setProperty("rate", self.rate)      # clear, not rushed
+            engine.setProperty("volume", 1.0)          # normalised full volume
+            engine.say(chunk)
+            engine.runAndWait()
+        finally:
+            self._engine = None
+            if engine is not None:
+                try:
+                    engine.stop()
+                except Exception:
+                    pass
+                del engine  # never reuse: next utterance builds a new one
+            _com_uninitialize(com)
+
+    def interrupt(self) -> None:
+        engine = self._engine
+        if engine is not None:
+            try:
+                engine.stop()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        self._engine = None
 
 
 _PS_SCRIPT = (
@@ -336,7 +361,7 @@ class _PowerShellBackend:
         self.interrupt()
 
 
-_BACKEND_CLASSES = (_Pyttsx3Backend, _SapiBackend, _PowerShellBackend)
+_BACKEND_CLASSES = (_SapiBackend, _Pyttsx3Backend, _PowerShellBackend)
 
 
 def default_backend_factories():
@@ -379,6 +404,9 @@ def run_voice_test(phrase: str, rate: int = 175, voice: str = "",
             backend = factory(rate, voice)
             backend.prepare()
             backend.speak(phrase, interrupt)
+            # Second utterance on purpose: the classic bug is speaking
+            # the first reply and then going silent.
+            backend.speak("Second check. I can keep talking.", interrupt)
             backend.close()
         except Exception as exc:
             out(f"  {label:<18} FAIL  {exc}")
@@ -420,28 +448,44 @@ def doctor_lines(settings, factories=None) -> list[str]:
 
 
 class Speaker:
-    """Queued TTS with a fallback chain and a visible status.
+    """Queued TTS with a fallback chain, a watchdog and a visible status.
 
     ``status`` is always human-readable ("Voice: on (SAPI)",
     "Voice: OFF — ..."); ``error`` holds the last failure reason.
     ``on_status(status)`` and ``on_speaking(bool)`` callbacks fire from
     the worker thread — UIs should forward them through a queue.
+
+    Reliability rules (the "only the first reply speaks" fix):
+    * every chunk runs in a supervised thread with a time budget — a
+      backend that hangs is interrupted and the chunk retries on the
+      next backend instead of blocking the queue forever;
+    * a backend that returns near-instantly for a long chunk is treated
+      as a silent no-op failure, not a success;
+    * interrupt/barge-in never poisons the next utterance (backends use
+      fresh engines/voices per utterance, and the interrupt flag is
+      cleared when the next utterance starts);
+    * if every backend fails for one reply, voice is NOT dead for the
+      session — the next reply retries the whole chain from the top;
+    * is_speaking is always reset, even on errors.
     """
 
     def __init__(self, enabled: bool = True, rate: int = 175, voice: str = "",
-                 backend_factories=None, log=None):
+                 backend_factories=None, log=None,
+                 speech_timeout: float | None = None):
         self.enabled = enabled
         self.rate = rate
         self.voice = voice
         self._factories = backend_factories or default_backend_factories()
         self._log = log or (lambda msg: print(msg, flush=True))
+        # Test hook / hard cap: max seconds one chunk may take.
+        self._speech_timeout = speech_timeout
         self._queue: queue.Queue[str | None] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._backend = None
         self._backend_index = 0
         self._interrupt = threading.Event()
         self._stopped = False
-        self._dead = False
+        self._dead = False  # kept for compatibility; failures now retry
         self._pending = 0
         self._idle = threading.Condition()
         self.is_speaking = False
@@ -455,7 +499,7 @@ class Speaker:
     @property
     def available(self) -> bool:
         """True once a backend has actually spoken (or is ready to)."""
-        return self.enabled and not self._dead and self.backend_name is not None
+        return self.enabled and self.backend_name is not None
 
     # -- status ------------------------------------------------------------
     def _set_status(self, status: str, error: str | None = None) -> None:
@@ -471,9 +515,17 @@ class Speaker:
                 except Exception:
                     pass
 
+    def _notify_speaking(self, on: bool) -> None:
+        self.is_speaking = on
+        if self.on_speaking:
+            try:
+                self.on_speaking(on)
+            except Exception:
+                pass  # a broken UI callback must never kill speech
+
     # -- lifecycle -----------------------------------------------------------
     def start(self) -> bool:
-        """Start (or retry after a total failure) the TTS worker thread."""
+        """Start (or retry after a failure) the TTS worker thread."""
         if not self.enabled:
             self._set_status("Voice: OFF (disabled in settings)")
             return False
@@ -493,25 +545,23 @@ class Speaker:
 
     def say(self, text: str) -> bool:
         """Queue speech. Works before the engine is ready — the greeting
-        waits in the queue instead of being dropped. Returns False (and
-        says why, via status/log) only if voice is off or fully broken."""
+        waits in the queue instead of being dropped. Every reply goes
+        through here; a past failure never blocks later replies."""
         if not text or not text.strip():
             return False
         if not self.enabled:
             self._set_status("Voice: OFF (disabled in settings)")
             return False
-        if self._dead:
-            self._log(f"[Ma voice] cannot speak, voice is off: {self.error}")
-            return False
         if not (self._thread and self._thread.is_alive()) and not self._stopped:
-            self.start()
+            self.start()  # worker died or never started: revive it
         with self._idle:
             self._pending += 1
         self._queue.put(text[:1200])
         return True
 
     def interrupt(self) -> None:
-        """Stop current speech and drop anything queued (barge-in)."""
+        """Stop current speech and drop anything queued (barge-in).
+        Safe to call while idle: the next utterance clears the flag."""
         self._interrupt.set()
         drained = 0
         while True:
@@ -549,100 +599,155 @@ class Speaker:
         self._queue.put(None)
 
     # -- worker ---------------------------------------------------------------
+    def _chunk_budget(self, chunk: str) -> float:
+        """Seconds a chunk may take before the watchdog intervenes."""
+        if self._speech_timeout is not None:
+            return self._speech_timeout
+        words = max(1, len(chunk.split()))
+        expected = words / max(60, self.rate) * 60.0
+        return min(120.0, max(10.0, expected * 2.5 + 5.0))
+
     def _next_backend(self):
-        """Create the next backend in the chain, or None when exhausted."""
-        while self._backend_index < len(self._factories):
-            name, label, factory = self._factories[self._backend_index]
-            self._backend_index += 1
+        """Create the next backend in the chain, or None when exhausted.
+        prepare() runs later, inside the supervised attempt thread, so
+        COM objects are created on the thread that uses them."""
+        if self._backend_index >= len(self._factories):
+            return None
+        name, label, factory = self._factories[self._backend_index]
+        self._backend_index += 1
+        try:
+            backend = factory(self.rate, self.voice)
+        except Exception as exc:
+            self._log(f"[Ma voice] {label} unavailable: {exc}")
+            self.error = f"{label}: {exc}"
+            return self._next_backend()
+        backend.name = getattr(backend, "name", name)
+        backend.label = getattr(backend, "label", label)
+        return backend
+
+    def _attempt(self, backend, chunk: str) -> None:
+        """Run one backend on one chunk under the watchdog.
+
+        Raises on failure/hang/silent-no-op so the caller can fall back.
+        """
+        outcome: dict = {}
+
+        def target() -> None:
             try:
-                backend = factory(self.rate, self.voice)
-                backend.prepare()
-            except Exception as exc:
-                self._log(f"[Ma voice] {label} unavailable: {exc}")
-                self.error = f"{label}: {exc}"
-                continue
-            backend.name = getattr(backend, "name", name)
-            backend.label = getattr(backend, "label", label)
-            return backend
-        return None
+                try:
+                    backend.prepare()
+                except BaseException as exc:
+                    exc.unavailable = True  # type: ignore[attr-defined]
+                    raise
+                backend.speak(chunk, self._interrupt)
+            except BaseException as exc:  # report, never die silently
+                outcome["error"] = exc
+
+        worker = threading.Thread(target=target, name="ma-tts-attempt",
+                                  daemon=True)
+        started = time.time()
+        worker.start()
+        worker.join(timeout=self._chunk_budget(chunk))
+        elapsed = time.time() - started
+        if worker.is_alive():
+            self._log(f"[Ma voice] {backend.label} hung for "
+                      f"{elapsed:.0f}s on one chunk — interrupting it "
+                      f"and retrying on the next backend")
+            try:
+                backend.interrupt()
+            except Exception:
+                pass
+            worker.join(timeout=1.0)  # grace; abandon if still stuck
+            raise BackendUnavailable(
+                f"{backend.label} hung while speaking (watchdog)")
+        if "error" in outcome:
+            raise outcome["error"]
+        words = len(chunk.split())
+        if (words >= 10 and elapsed < 0.25
+                and not self._interrupt.is_set()):
+            # Real speech of 10+ words cannot finish in a blink; this
+            # backend silently did nothing (the reused-engine bug).
+            raise BackendUnavailable(
+                f"{backend.label} returned instantly without speaking")
 
     def _speak_chunk(self, chunk: str) -> bool:
-        """Speak one chunk, falling through backends on failure."""
+        """Speak one chunk, falling through backends on any failure."""
         while True:
+            if self._interrupt.is_set():
+                return True  # user barged in; not a backend failure
             if self._backend is None:
                 self._backend = self._next_backend()
                 if self._backend is None:
                     return False
                 self.backend_name = self._backend.name
-                self._set_status(f"Voice: on ({self._backend.label})")
+                self._set_status(f"Voice: starting ({self._backend.label})…")
+            backend = self._backend
             try:
-                self._backend.speak(chunk, self._interrupt)
+                self._attempt(backend, chunk)
+                self._set_status(f"Voice: on ({backend.label})")
                 return True
             except Exception as exc:
-                label = self._backend.label
-                self._log(f"[Ma voice] {label} failed while speaking: {exc}")
-                self.error = f"{label}: {exc}"
+                if getattr(exc, "unavailable", False):
+                    self._log(f"[Ma voice] {backend.label} unavailable: {exc}")
+                else:
+                    self._log(f"[Ma voice] {backend.label} failed while "
+                              f"speaking: {exc}")
+                self.error = f"{backend.label}: {exc}"
                 try:
-                    self._backend.close()
+                    backend.close()
                 except Exception:
                     pass
                 self._backend = None
                 self.backend_name = None
                 if self._interrupt.is_set():
-                    return True  # user barged in; not a backend failure
+                    return True
 
-    def _fail_all(self) -> None:
-        self._dead = True
+    def _chain_failed(self) -> None:
+        """Every backend failed for this reply. Report loudly, but reset
+        the chain so the NEXT reply tries again from the top instead of
+        voice staying dead for the whole session."""
         reason = self.error or "no TTS backend available"
         self._set_status(
             f"Voice: OFF — could not start speech ({reason}). "
             f"Run: {INSTALL_HINT}, then: python -m ma --voice-test",
             error=reason)
-        # Drop queued speech instead of holding it forever.
-        drained = 0
-        while True:
-            try:
-                item = self._queue.get_nowait()
-            except queue.Empty:
-                break
-            if item is not None:
-                drained += 1
-        if drained:
-            with self._idle:
-                self._pending = max(0, self._pending - drained)
-                self._idle.notify_all()
+        self._backend = None
+        self._backend_index = 0
+        self.backend_name = None
 
     def _run(self) -> None:
-        try:
-            while True:
-                text = self._queue.get()
-                if text is None:
-                    break
-                self._interrupt.clear()
-                try:
-                    self.is_speaking = True
-                    if self.on_speaking:
-                        self.on_speaking(True)
-                    for chunk in chunk_sentences(text):
-                        if self._interrupt.is_set():
-                            break
-                        if not self._speak_chunk(chunk):
-                            self._fail_all()
-                            return
-                finally:
-                    self.is_speaking = False
-                    if self.on_speaking:
-                        self.on_speaking(False)
-                    with self._idle:
-                        self._pending = max(0, self._pending - 1)
-                        self._idle.notify_all()
-        finally:
-            if self._backend is not None:
-                try:
-                    self._backend.close()
-                except Exception:
-                    pass
+        while True:
+            text = self._queue.get()
+            if text is None:
+                break
+            # Clear any stale barge-in flag from while we were idle, so
+            # it can never mute this or later utterances.
+            self._interrupt.clear()
+            try:
+                self._notify_speaking(True)
+                for chunk in chunk_sentences(text):
+                    if self._interrupt.is_set():
+                        break
+                    if not self._speak_chunk(chunk):
+                        self._chain_failed()
+                        break  # skip rest of this reply; next one retries
+            except Exception as exc:  # worker must survive anything
+                self._log(f"[Ma voice] unexpected speech error: {exc}")
+                self.error = str(exc)
                 self._backend = None
+                self._backend_index = 0
+                self.backend_name = None
+            finally:
+                self._notify_speaking(False)
+                with self._idle:
+                    self._pending = max(0, self._pending - 1)
+                    self._idle.notify_all()
+        if self._backend is not None:
+            try:
+                self._backend.close()
+            except Exception:
+                pass
+            self._backend = None
 
 
 class Listener:

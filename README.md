@@ -77,8 +77,11 @@ python -m ma --doctor            # check mic, speech, TTS, Gemini key
 
 ## No voice? Fix it in one minute
 
-Ma speaks through a fallback chain — **pyttsx3 → Windows SAPI →
-PowerShell speech** (built into Windows, no installs needed) — and the HUD
+Ma speaks through a fallback chain — **Windows SAPI → pyttsx3 →
+PowerShell speech** (built into Windows, no installs needed) — with a
+fresh voice/engine for every reply and a watchdog that retries on the
+next backend if one hangs or goes silent, so Ma keeps talking reply
+after reply instead of only speaking the first one. The HUD
 status line always shows which one is live, e.g. `Voice: on (SAPI)` or
 `Voice: OFF — ...` with the reason. If you cannot hear Ma:
 
